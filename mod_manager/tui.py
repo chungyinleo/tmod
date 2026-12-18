@@ -23,12 +23,18 @@ from .gamebanana import (
     sanitize_folder_name,
 )
 from .manager import (
+    AuthorConflictResolution,
     assign_mod,
+    author_exists,
     clean_backups,
     discover_and_merge,
     ensure_extractors,
+    find_author_merge_conflicts,
+    find_character_collision,
     install_mod_from_archive,
     list_backups,
+    rename_character,
+    rename_or_merge_author,
     sync_symlinks,
     toggle_mod,
     unassigned_mods,
@@ -524,6 +530,7 @@ def _show_help(stdscr: curses.window) -> None:
         ("Mod Actions", [
             ("Space or Enter", "Toggle mod on/off (or collapse group on header)"),
             ("a", "Assign / reassign mod to character or Always On"),
+            ("e", "Edit / rename current Character or Author group"),
             ("Tab or v", "Switch between By Character and By Author view"),
             ("/", "Filter mods by name, author, or character"),
             ("Esc", "Clear active filter"),
@@ -711,32 +718,22 @@ def _pick_gb_files(
             return [f for f in visible if f.file_id in selected_ids]
 
 
-def _resolve_collision(
+def _prompt_choice(
     stdscr: curses.window,
-    author: str,
-    mod_name: str,
-) -> Literal["backup_replace", "rename", "cancel"]:
-    """Notify user of an existing folder collision and let them choose how to proceed."""
-    options = [
-        ("backup_replace", "Backup existing mod to .backups and replace"),
-        ("rename", "Enter a different folder name for the new download"),
-        ("cancel", "Skip / cancel this download"),
-    ]
+    title: str,
+    heading: str,
+    subtitle: str,
+    options: list[tuple[str, str]],
+) -> str | None:
+    """Render a reusable choice dialog supporting ↑/↓ and j/k. Returns key or None on Esc/q."""
     cursor = 0
-
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
-        _safe_addstr(stdscr, 1, 2, "Mod Name Collision", _pair(PAIR_ALWAYS, curses.A_BOLD))
+        _safe_addstr(stdscr, 1, 2, title, _pair(PAIR_ALWAYS, curses.A_BOLD))
         _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
-        _safe_addstr(
-            stdscr,
-            4,
-            2,
-            f"A mod already exists at: {author}/{mod_name}",
-            _pair(PAIR_ERROR, curses.A_BOLD),
-        )
-        _safe_addstr(stdscr, 5, 2, "Choose how to handle this collision:")
+        _safe_addstr(stdscr, 4, 2, heading, _pair(PAIR_ERROR, curses.A_BOLD))
+        _safe_addstr(stdscr, 5, 2, subtitle)
 
         for idx, (_, label) in enumerate(options):
             y = 7 + idx
@@ -750,21 +747,41 @@ def _resolve_collision(
             stdscr,
             height - 2,
             2,
-            "↑/↓: Move | Enter: Confirm | Esc: Cancel",
+            "↑/↓ or j/k: Move | Enter: Confirm | Esc/q: Cancel",
             _pair(PAIR_DIM, curses.A_DIM),
         )
         stdscr.refresh()
         key = _read_key(stdscr)
         if key == curses.KEY_RESIZE:
             continue
-        if key == "ESC":
-            return "cancel"
+        if key in ("ESC", "q", "Q"):
+            return None
         if key in (curses.KEY_UP, "k"):
             cursor = max(0, cursor - 1)
         elif key in (curses.KEY_DOWN, "j"):
             cursor = min(len(options) - 1, cursor + 1)
         elif key == "ENTER":
-            return options[cursor][0]  # type: ignore[return-value]
+            return options[cursor][0]
+
+
+def _resolve_collision(
+    stdscr: curses.window,
+    author: str,
+    mod_name: str,
+) -> Literal["backup_replace", "rename", "cancel"]:
+    """Notify user of an existing folder collision and let them choose how to proceed."""
+    choice = _prompt_choice(
+        stdscr,
+        "Mod Name Collision",
+        f"A mod already exists at: {author}/{mod_name}",
+        "Choose how to handle this collision:",
+        [
+            ("backup_replace", "Backup existing mod to .backups and replace"),
+            ("rename", "Enter a different folder name for the new download"),
+            ("cancel", "Skip / cancel this download"),
+        ],
+    )
+    return choice if choice is not None else "cancel"  # type: ignore[return-value]
 
 
 def _show_extractor_settings(
@@ -1031,7 +1048,7 @@ class MainTUI:
         status_attr = _pair(PAIR_ERROR if self.status_is_warn else PAIR_ENABLED)
         _safe_addstr(self.stdscr, status_y, 1, self.status_msg, status_attr)
 
-        footer = "Space: Toggle | Tab: View | a: Assign | d: Download | u/U: Update | b: Backups | /: Filter | ?: Help | q: Quit"
+        footer = "Space: Toggle | Tab: View | a: Assign | e: Rename | d: Download | u/U: Update | b: Backups | ?: Help | q: Quit"
         _safe_addstr(self.stdscr, height - 1, 1, footer, _pair(PAIR_DIM, curses.A_DIM))
         self.stdscr.refresh()
         return list_height
@@ -1586,6 +1603,234 @@ class MainTUI:
                 else:
                     return
 
+    def _handle_rename_group(self, rows: list[DisplayRow]) -> None:
+        row = rows[self.cursor]
+        if self.view_mode == "character":
+            self._rename_character_flow(row.group_key)
+        else:
+            self._rename_author_flow(row.group_key)
+
+    def _rename_character_flow(self, old_name: str) -> None:
+        if old_name in (ALWAYS_ON, "__unassigned__"):
+            self._set_status("Built-in groups cannot be renamed.", warn=True)
+            return
+
+        candidate = old_name
+        while True:
+            new_name = _prompt_text(
+                self.stdscr,
+                "Rename Character",
+                f"Rename character '{old_name}' (keeps all grouped mods together):",
+                "New Character Name:",
+                initial=candidate,
+            )
+            if not new_name:
+                return
+            if new_name == old_name:
+                return
+
+            collision = find_character_collision(self.state, old_name, new_name)
+            if collision is not None:
+                choice = _prompt_choice(
+                    self.stdscr,
+                    "Character Name Collision",
+                    f"Character '{collision}' already exists.",
+                    f"Merge '{old_name}' into '{collision}' or choose a different name?",
+                    [
+                        ("merge", f"Merge all mods from '{old_name}' into '{collision}'"),
+                        ("rename", "Enter a different character name"),
+                        ("cancel", "Cancel"),
+                    ],
+                )
+                if choice == "rename":
+                    candidate = new_name
+                    continue
+                if choice != "merge":
+                    return
+
+            try:
+                res = rename_character(self.state, old_name, new_name)
+            except ValueError as exc:
+                _show_message(self.stdscr, "Rename Failed", str(exc), is_error=True)
+                return
+
+            if old_name in self.collapsed_groups:
+                self.collapsed_groups.discard(old_name)
+                self.collapsed_groups.add(res.new_name)
+            save_state(self.state, self.config_path)
+
+            if res.merged:
+                msg = f"Merged '{old_name}' -> '{res.new_name}' ({res.moved_count} mod(s))"
+                if res.disabled_mods:
+                    msg += f"; disabled {', '.join(res.disabled_mods)} to keep 1 active"
+                self._set_status(msg + ".")
+            else:
+                self._set_status(
+                    f"Renamed character '{old_name}' -> '{res.new_name}' ({res.moved_count} mod(s))."
+                )
+            return
+
+    def _rename_author_flow(self, old_author: str) -> None:
+        candidate = old_author
+        while True:
+            new_author = _prompt_text(
+                self.stdscr,
+                "Rename Author",
+                f"Rename author '{old_author}' (updates store folder and symlinks):",
+                "New Author Name:",
+                initial=candidate,
+            )
+            if not new_author:
+                return
+            sanitized = sanitize_folder_name(new_author, "")
+            if not sanitized or sanitized == ".backups":
+                _show_message(
+                    self.stdscr,
+                    "Invalid Author Name",
+                    f"'{new_author}' cannot be used as an author folder name.",
+                    is_error=True,
+                )
+                candidate = new_author
+                continue
+            if sanitized == old_author:
+                return
+
+            resolutions: dict[str, AuthorConflictResolution] = {}
+            if author_exists(self.state, sanitized):
+                choice = _prompt_choice(
+                    self.stdscr,
+                    "Author Name Collision",
+                    f"Author '{sanitized}' already exists.",
+                    f"Merge '{old_author}' into '{sanitized}' or choose a different name?",
+                    [
+                        ("merge", f"Merge all mods from '{old_author}' into '{sanitized}'"),
+                        ("rename", "Enter a different author name"),
+                        ("cancel", "Cancel"),
+                    ],
+                )
+                if choice == "rename":
+                    candidate = sanitized
+                    continue
+                if choice != "merge":
+                    return
+
+                conflicts = find_author_merge_conflicts(self.state, old_author, sanitized)
+                if conflicts:
+                    # Track already-taken names under target author to prevent secondary collisions.
+                    taken = {
+                        m.name for m in self.state.mods.values() if m.author == sanitized
+                    }
+                    target_dir = self.state.store_path / sanitized
+                    if target_dir.is_dir():
+                        taken.update(
+                            p.name
+                            for p in target_dir.iterdir()
+                            if p.is_dir() and not p.name.startswith(".")
+                        )
+                    incoming_non_conflict = {
+                        m.name
+                        for m in self.state.mods.values()
+                        if m.author == old_author and m.name not in conflicts
+                    }
+                    taken.update(incoming_non_conflict)
+
+                    for cname in conflicts:
+                        c_choice = _prompt_choice(
+                            self.stdscr,
+                            f"Merge Conflict ({conflicts.index(cname) + 1}/{len(conflicts)})",
+                            f"Both '{old_author}' and '{sanitized}' have '{cname}'.",
+                            "Choose how to resolve this mod folder conflict:",
+                            [
+                                (
+                                    "rename_incoming",
+                                    f"Rename incoming ({old_author}/{cname}) to a new folder name",
+                                ),
+                                (
+                                    "keep_incoming_backup_existing",
+                                    f"Keep incoming ({old_author}/{cname}) & backup existing ({sanitized}/{cname})",
+                                ),
+                                (
+                                    "keep_existing_backup_incoming",
+                                    f"Keep existing ({sanitized}/{cname}) & backup incoming ({old_author}/{cname})",
+                                ),
+                                ("cancel", "Cancel merge (no changes made)"),
+                            ],
+                        )
+                        if c_choice is None or c_choice == "cancel":
+                            self._set_status("Author merge cancelled.")
+                            return
+                        if c_choice == "rename_incoming":
+                            default_name = f"{cname}__from_{old_author}"
+                            while True:
+                                renamed = _prompt_text(
+                                    self.stdscr,
+                                    "Rename Conflicting Mod",
+                                    f"Enter new mod folder name under {sanitized}/:",
+                                    "Mod Folder Name:",
+                                    initial=default_name,
+                                )
+                                if not renamed:
+                                    self._set_status("Author merge cancelled.")
+                                    return
+                                clean_mod = sanitize_folder_name(renamed, "")
+                                if not clean_mod or clean_mod in taken:
+                                    _show_message(
+                                        self.stdscr,
+                                        "Name Unavailable",
+                                        f"'{renamed}' is invalid or already exists under {sanitized}/.",
+                                        is_error=True,
+                                    )
+                                    default_name = renamed
+                                    continue
+                                taken.add(clean_mod)
+                                resolutions[cname] = AuthorConflictResolution(
+                                    action="rename_incoming",
+                                    new_name=clean_mod,
+                                )
+                                break
+                        else:
+                            resolutions[cname] = AuthorConflictResolution(action=c_choice)  # type: ignore[arg-type]
+
+            try:
+                res = rename_or_merge_author(
+                    self.state, old_author, sanitized, resolutions=resolutions
+                )
+            except (ValueError, OSError) as exc:
+                _show_message(self.stdscr, "Author Rename Failed", str(exc), is_error=True)
+                return
+
+            # Re-key cached update notifications for renamed/merged mods.
+            renamed_map = dict(res.renamed_mods)
+            for old_mid in [k for k in list(self.available_updates) if k.startswith(f"{old_author}/")]:
+                upd = self.available_updates.pop(old_mid)
+                old_mod_name = old_mid.split("/", 1)[1]
+                new_mod_name = renamed_map.get(old_mod_name, old_mod_name)
+                new_mid = make_mod_id(res.new_author, new_mod_name)
+                if new_mid in self.state.mods:
+                    self.available_updates[new_mid] = upd
+
+            if old_author in self.collapsed_groups:
+                self.collapsed_groups.discard(old_author)
+                self.collapsed_groups.add(res.new_author)
+            save_state(self.state, self.config_path)
+
+            if res.sync.warnings:
+                self._set_status("; ".join(res.sync.warnings), warn=True)
+            elif res.merged:
+                parts = [f"{res.moved_count} moved"]
+                if res.renamed_mods:
+                    parts.append(f"{len(res.renamed_mods)} renamed")
+                if res.backed_up:
+                    parts.append(f"{len(res.backed_up)} backed up")
+                self._set_status(
+                    f"Merged author '{old_author}' -> '{res.new_author}' ({', '.join(parts)})."
+                )
+            else:
+                self._set_status(
+                    f"Renamed author '{old_author}' -> '{res.new_author}' ({res.moved_count} mod(s), symlinks updated)."
+                )
+            return
+
     def run(self) -> None:
         # Initial cursor on first mod row if available
         initial_rows = self._build_rows()
@@ -1636,6 +1881,8 @@ class MainTUI:
                         save_state(self.state, self.config_path)
                         cat = "Always On" if mod.is_always_on else mod.category
                         self._set_status(f"Assigned {mod.mod_id} -> {cat}.")
+            elif key in ("e", "E") and rows:
+                self._handle_rename_group(rows)
             elif key in ("d", "D"):
                 self._handle_download()
             elif key == "u":

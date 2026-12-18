@@ -7,8 +7,14 @@ import tempfile
 import unittest
 
 from mod_manager.manager import (
+    AuthorConflictResolution,
     assign_mod,
     discover_and_merge,
+    find_author_merge_conflicts,
+    find_character_collision,
+    list_backups,
+    rename_character,
+    rename_or_merge_author,
     scan_store,
     sync_symlinks,
     toggle_mod,
@@ -186,6 +192,129 @@ class ModManagerTests(unittest.TestCase):
         completed, matches = _complete_dir_path(f"{self.store}/auth")
         self.assertEqual(matches, ["author1", "author2"])
         self.assertEqual(completed, f"{self.store}/author")
+
+    def test_rename_and_merge_character(self) -> None:
+        discover_and_merge(self.state)
+        assign_mod(self.state, "author1/raiden_summer", "raiden")
+        assign_mod(self.state, "author2/raiden_kimono", "Ei")
+        toggle_mod(self.state, "author1/raiden_summer")
+        toggle_mod(self.state, "author2/raiden_kimono")
+
+        # Case-only rename on same character is not a collision
+        self.assertIsNone(find_character_collision(self.state, "raiden", "Raiden"))
+        res_cap = rename_character(self.state, "raiden", "Raiden")
+        self.assertFalse(res_cap.merged)
+        self.assertEqual(self.state.mods["author1/raiden_summer"].category, "Raiden")
+        self.assertTrue(self.state.mods["author1/raiden_summer"].enabled)
+        self.assertIn("Raiden", self.state.known_characters())
+        self.assertNotIn("raiden", self.state.known_characters())
+
+        # Merging Ei -> raiden detects existing Raiden and preserves Raiden's active mod
+        self.assertEqual(find_character_collision(self.state, "Ei", "raiden"), "Raiden")
+        res_merge = rename_character(self.state, "Ei", "raiden")
+        self.assertTrue(res_merge.merged)
+        self.assertEqual(res_merge.new_name, "Raiden")
+        self.assertEqual(res_merge.disabled_mods, ["author2/raiden_kimono"])
+        self.assertEqual(self.state.mods["author2/raiden_kimono"].category, "Raiden")
+        self.assertFalse(self.state.mods["author2/raiden_kimono"].enabled)
+        self.assertTrue(self.state.mods["author1/raiden_summer"].enabled)
+        self.assertFalse((self.mods_dir / "author2__raiden_kimono").exists())
+        self.assertTrue((self.mods_dir / "author1__raiden_summer").is_symlink())
+
+    def test_rename_author_updates_store_and_symlinks(self) -> None:
+        discover_and_merge(self.state)
+        assign_mod(self.state, "author1/hud_fix", ALWAYS_ON)
+        assign_mod(self.state, "author1/raiden_summer", "Raiden")
+        toggle_mod(self.state, "author1/raiden_summer")
+
+        res = rename_or_merge_author(self.state, "author1", "AuthorOne")
+        self.assertFalse(res.merged)
+        self.assertEqual(res.moved_count, 2)
+        self.assertFalse((self.store / "author1").exists())
+        self.assertTrue((self.store / "AuthorOne" / "hud_fix").is_dir())
+        self.assertTrue((self.store / "AuthorOne" / "raiden_summer").is_dir())
+
+        self.assertNotIn("author1/hud_fix", self.state.mods)
+        self.assertTrue(self.state.mods["AuthorOne/hud_fix"].enabled)
+        self.assertTrue(self.state.mods["AuthorOne/raiden_summer"].enabled)
+        self.assertEqual(self.state.mods["AuthorOne/raiden_summer"].category, "Raiden")
+
+        self.assertFalse((self.mods_dir / "author1__hud_fix").exists())
+        self.assertFalse((self.mods_dir / "author1__raiden_summer").exists())
+        self.assertTrue((self.mods_dir / "AuthorOne__hud_fix").is_symlink())
+        self.assertTrue((self.mods_dir / "AuthorOne__raiden_summer").is_symlink())
+        self.assertEqual(
+            (self.mods_dir / "AuthorOne__raiden_summer").resolve(),
+            (self.store / "AuthorOne" / "raiden_summer").resolve(),
+        )
+
+    def test_merge_author_conflict_resolutions(self) -> None:
+        # Build three overlapping mods and one non-overlapping mod under author1 -> author2
+        for folder in ("shared_rename", "shared_keep_in", "shared_keep_ex", "unique_in"):
+            p = self.store / "author1" / folder
+            p.mkdir(parents=True)
+            (p / "marker.txt").write_text(f"from_author1_{folder}", encoding="utf-8")
+        for folder in ("shared_rename", "shared_keep_in", "shared_keep_ex"):
+            p = self.store / "author2" / folder
+            p.mkdir(parents=True)
+            (p / "marker.txt").write_text(f"from_author2_{folder}", encoding="utf-8")
+
+        discover_and_merge(self.state)
+        assign_mod(self.state, "author1/shared_rename", ALWAYS_ON)
+        assign_mod(self.state, "author1/shared_keep_in", "CharA")
+        toggle_mod(self.state, "author1/shared_keep_in")
+        assign_mod(self.state, "author1/shared_keep_ex", "CharB")
+        toggle_mod(self.state, "author1/shared_keep_ex")
+        assign_mod(self.state, "author2/shared_keep_ex", "CharC")
+        toggle_mod(self.state, "author2/shared_keep_ex")
+
+        conflicts = find_author_merge_conflicts(self.state, "author1", "author2")
+        self.assertEqual(conflicts, ["shared_keep_ex", "shared_keep_in", "shared_rename"])
+
+        resolutions = {
+            "shared_rename": AuthorConflictResolution(
+                action="rename_incoming", new_name="shared_rename_v2"
+            ),
+            "shared_keep_in": AuthorConflictResolution(
+                action="keep_incoming_backup_existing"
+            ),
+            "shared_keep_ex": AuthorConflictResolution(
+                action="keep_existing_backup_incoming"
+            ),
+        }
+        res = rename_or_merge_author(self.state, "author1", "author2", resolutions=resolutions)
+        self.assertTrue(res.merged)
+        self.assertEqual(len(res.backed_up), 2)
+        self.assertEqual(res.renamed_mods, [("shared_rename", "shared_rename_v2")])
+
+        # unique_in moved cleanly
+        self.assertTrue((self.store / "author2" / "unique_in").is_dir())
+        # shared_rename moved to shared_rename_v2 and kept symlink updated
+        self.assertEqual(
+            (self.store / "author2" / "shared_rename_v2" / "marker.txt").read_text(encoding="utf-8"),
+            "from_author1_shared_rename",
+        )
+        self.assertTrue((self.mods_dir / "author2__shared_rename_v2").is_symlink())
+        self.assertFalse((self.mods_dir / "author1__shared_rename").exists())
+
+        # shared_keep_in replaced author2's folder with author1's and backed up author2's
+        self.assertEqual(
+            (self.store / "author2" / "shared_keep_in" / "marker.txt").read_text(encoding="utf-8"),
+            "from_author1_shared_keep_in",
+        )
+        self.assertTrue((self.mods_dir / "author2__shared_keep_in").is_symlink())
+        self.assertFalse((self.mods_dir / "author1__shared_keep_in").exists())
+
+        # shared_keep_ex kept author2's folder and backed up author1's (unlinking author1's symlink)
+        self.assertEqual(
+            (self.store / "author2" / "shared_keep_ex" / "marker.txt").read_text(encoding="utf-8"),
+            "from_author2_shared_keep_ex",
+        )
+        self.assertTrue((self.mods_dir / "author2__shared_keep_ex").is_symlink())
+        self.assertFalse((self.mods_dir / "author1__shared_keep_ex").exists())
+
+        backups = list_backups(self.state)
+        self.assertEqual(len(backups), 2)
 
 
 if __name__ == "__main__":

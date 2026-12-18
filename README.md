@@ -48,6 +48,7 @@ pip install --user .
 | `Space` or `Enter` | Toggle mod on/off (or collapse/expand group) |
 | `Tab` or `v` | Switch between **By Character** and **By Author** |
 | `a` | Assign / reassign mod to character or Always On |
+| `e` | Rename / merge current Character or Author group |
 | `d` | Download mod from a GameBanana URL |
 | `u` / `U` | Check selected mod / all tracked mods for updates |
 | `b` | View and clean backups in `.backups` |

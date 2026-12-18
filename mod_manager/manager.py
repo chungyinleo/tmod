@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+from typing import Literal
 
 from .archive import ArchiveError, detect_extractors, extract_archive_to_dir
 from .models import ALWAYS_ON, AppState, ModEntry, ModSource, make_mod_id
@@ -432,3 +433,277 @@ def install_mod_from_archive(
 
     sync = sync_symlinks(state)
     return entry, backup_path, sync
+
+
+@dataclass
+class CharacterRenameResult:
+    """Outcome of renaming or merging a character group."""
+
+    old_name: str
+    new_name: str
+    merged: bool
+    moved_count: int
+    disabled_mods: list[str]
+    sync: SyncResult
+
+
+@dataclass
+class AuthorConflictResolution:
+    """Resolution choice for a single mod-name collision while merging authors."""
+
+    action: Literal[
+        "rename_incoming",
+        "keep_incoming_backup_existing",
+        "keep_existing_backup_incoming",
+    ]
+    new_name: str = ""
+
+
+@dataclass
+class AuthorRenameResult:
+    """Outcome of renaming or merging an author group."""
+
+    old_author: str
+    new_author: str
+    merged: bool
+    moved_count: int
+    backed_up: list[Path]
+    renamed_mods: list[tuple[str, str]]
+    sync: SyncResult
+
+
+def find_character_collision(state: AppState, old_name: str, new_name: str) -> str | None:
+    """Return existing character name if new_name collides with a different character."""
+    cleaned = new_name.strip()
+    if not cleaned:
+        raise ValueError("Character name cannot be empty.")
+    for existing in state.known_characters():
+        if existing.casefold() == old_name.casefold():
+            continue
+        if existing.casefold() == cleaned.casefold():
+            return existing
+    return None
+
+
+def rename_character(
+    state: AppState,
+    old_name: str,
+    new_name: str,
+) -> CharacterRenameResult:
+    """Rename character old_name to new_name (or merge into existing new_name)."""
+    cleaned = new_name.strip()
+    if not cleaned:
+        raise ValueError("Character name cannot be empty.")
+
+    collision = find_character_collision(state, old_name, cleaned)
+    merged = collision is not None
+    target_name = collision if collision is not None else cleaned
+
+    target_has_active = merged and any(
+        m.category == target_name and m.enabled for m in state.mods.values()
+    )
+
+    moved_count = 0
+    disabled_mods: list[str] = []
+    for mod in state.mods.values():
+        if mod.category == old_name:
+            mod.category = target_name
+            moved_count += 1
+            if mod.enabled:
+                if target_has_active:
+                    mod.enabled = False
+                    disabled_mods.append(mod.mod_id)
+                else:
+                    target_has_active = True
+
+    state.characters = [c for c in state.characters if c != old_name]
+    if target_name not in state.characters:
+        state.characters.append(target_name)
+
+    extra_disabled = enforce_character_exclusivity(state)
+    for mid in extra_disabled:
+        if mid not in disabled_mods:
+            disabled_mods.append(mid)
+
+    sync = sync_symlinks(state)
+    return CharacterRenameResult(
+        old_name=old_name,
+        new_name=target_name,
+        merged=merged,
+        moved_count=moved_count,
+        disabled_mods=disabled_mods,
+        sync=sync,
+    )
+
+
+def _validate_author_folder_name(name: str) -> str:
+    cleaned = name.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..", BACKUP_DIR_NAME)
+        or cleaned.startswith(".")
+        or any(sep in cleaned for sep in ("/", "\\", "\x00"))
+    ):
+        raise ValueError(f"Invalid author folder name: {name!r}")
+    return cleaned
+
+
+def author_exists(state: AppState, author: str) -> bool:
+    """Return True if author folder exists on disk or in state.mods."""
+    if (state.store_path / author).exists():
+        return True
+    return any(m.author == author for m in state.mods.values())
+
+
+def _author_mod_names(state: AppState, author: str) -> list[str]:
+    names = {m.name for m in state.mods.values() if m.author == author}
+    author_dir = state.store_path / author
+    if author_dir.is_dir():
+        for entry in author_dir.iterdir():
+            if not entry.name.startswith(".") and entry.is_dir():
+                names.add(entry.name)
+    return sorted(names, key=str.casefold)
+
+
+def find_author_merge_conflicts(
+    state: AppState,
+    old_author: str,
+    new_author: str,
+) -> list[str]:
+    """Return sorted mod names under old_author that already exist under new_author."""
+    target_names = set(_author_mod_names(state, new_author))
+    return [name for name in _author_mod_names(state, old_author) if name in target_names]
+
+
+def rename_or_merge_author(
+    state: AppState,
+    old_author: str,
+    new_author: str,
+    resolutions: dict[str, AuthorConflictResolution] | None = None,
+) -> AuthorRenameResult:
+    """Rename author folder old_author -> new_author, or merge into existing new_author.
+
+    Updates ModEntry keys and syncs symlinks (<old_author>__<mod> -> <new_author>__<mod>).
+    """
+    target_author = _validate_author_folder_name(new_author)
+    if target_author == old_author:
+        return AuthorRenameResult(
+            old_author=old_author,
+            new_author=target_author,
+            merged=False,
+            moved_count=0,
+            backed_up=[],
+            renamed_mods=[],
+            sync=SyncResult(),
+        )
+
+    store_path = state.store_path
+    old_dir = store_path / old_author
+    target_dir = store_path / target_author
+    merging = author_exists(state, target_author)
+
+    if not merging:
+        if old_dir.exists():
+            shutil.move(str(old_dir), str(target_dir))
+        moved_count = 0
+        for old_id in [mid for mid, m in state.mods.items() if m.author == old_author]:
+            entry = state.mods.pop(old_id)
+            entry.author = target_author
+            state.mods[entry.mod_id] = entry
+            moved_count += 1
+        sync = sync_symlinks(state)
+        return AuthorRenameResult(
+            old_author=old_author,
+            new_author=target_author,
+            merged=False,
+            moved_count=moved_count,
+            backed_up=[],
+            renamed_mods=[],
+            sync=sync,
+        )
+
+    # Merging old_author into existing target_author.
+    res_map = resolutions or {}
+    conflicts = find_author_merge_conflicts(state, old_author, target_author)
+    incoming_names = _author_mod_names(state, old_author)
+    existing_target_names = set(_author_mod_names(state, target_author))
+
+    for cname in conflicts:
+        if cname not in res_map:
+            raise ValueError(f"Missing conflict resolution for {old_author}/{cname}")
+
+    # Validate any rename_incoming targets before touching disk.
+    reserved = set(existing_target_names) | (set(incoming_names) - set(conflicts))
+    for cname in conflicts:
+        res = res_map[cname]
+        if res.action == "rename_incoming":
+            new_mod_name = _validate_author_folder_name(res.new_name)
+            if new_mod_name in reserved:
+                raise ValueError(
+                    f"Target mod name already exists under {target_author}: {new_mod_name}"
+                )
+            reserved.add(new_mod_name)
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    backed_up: list[Path] = []
+    renamed_mods: list[tuple[str, str]] = []
+    moved_count = 0
+
+    for mod_name in incoming_names:
+        old_id = make_mod_id(old_author, mod_name)
+        src_mod_dir = old_dir / mod_name
+
+        if mod_name not in conflicts:
+            if src_mod_dir.exists():
+                shutil.move(str(src_mod_dir), str(target_dir / mod_name))
+            if old_id in state.mods:
+                entry = state.mods.pop(old_id)
+                entry.author = target_author
+                state.mods[entry.mod_id] = entry
+            moved_count += 1
+            continue
+
+        res = res_map[mod_name]
+        if res.action == "rename_incoming":
+            new_mod_name = _validate_author_folder_name(res.new_name)
+            if src_mod_dir.exists():
+                shutil.move(str(src_mod_dir), str(target_dir / new_mod_name))
+            if old_id in state.mods:
+                entry = state.mods.pop(old_id)
+                entry.author = target_author
+                entry.name = new_mod_name
+                state.mods[entry.mod_id] = entry
+            renamed_mods.append((mod_name, new_mod_name))
+            moved_count += 1
+        elif res.action == "keep_incoming_backup_existing":
+            existing_dir = target_dir / mod_name
+            if existing_dir.exists():
+                backed_up.append(backup_mod_folder(state, target_author, mod_name))
+            existing_target_id = make_mod_id(target_author, mod_name)
+            state.mods.pop(existing_target_id, None)
+            if src_mod_dir.exists():
+                shutil.move(str(src_mod_dir), str(target_dir / mod_name))
+            if old_id in state.mods:
+                entry = state.mods.pop(old_id)
+                entry.author = target_author
+                state.mods[entry.mod_id] = entry
+            moved_count += 1
+        elif res.action == "keep_existing_backup_incoming":
+            if src_mod_dir.exists():
+                backed_up.append(backup_mod_folder(state, old_author, mod_name))
+            state.mods.pop(old_id, None)
+
+    if old_dir.is_dir() and not any(old_dir.iterdir()):
+        old_dir.rmdir()
+
+    enforce_character_exclusivity(state)
+    sync = sync_symlinks(state)
+    return AuthorRenameResult(
+        old_author=old_author,
+        new_author=target_author,
+        merged=True,
+        moved_count=moved_count,
+        backed_up=backed_up,
+        renamed_mods=renamed_mods,
+        sync=sync,
+    )
