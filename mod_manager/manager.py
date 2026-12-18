@@ -377,9 +377,9 @@ def clean_backups(
     return removed, freed
 
 
-def install_mod_from_archive(
+def install_staged_mod(
     state: AppState,
-    archive_path: Path,
+    staged_mod: Path,
     author: str,
     mod_name: str,
     source: ModSource,
@@ -387,26 +387,20 @@ def install_mod_from_archive(
     replace_existing: bool = False,
     preserve_assignment: bool = False,
 ) -> tuple[ModEntry, Path | None, SyncResult]:
-    """Extract archive_path safely into mods_store/<author>/<mod_name>.
+    """Install an already-extracted staging directory into mods_store/<author>/<mod_name>.
 
-    Extracts into staging before moving any existing mod to .backups, so a failed
-    extraction never alters existing store contents. Returns (entry, backup_path, sync_result).
+    Backs up any existing mod to .backups before moving staged_mod into place.
     """
-    extractors = ensure_extractors(state)
     dest_dir = state.store_path / author / mod_name
 
-    with tempfile.TemporaryDirectory(prefix="modman_install_") as tmp:
-        staged_mod = Path(tmp) / mod_name
-        extract_archive_to_dir(archive_path, staged_mod, extractors)
+    backup_path: Path | None = None
+    if dest_dir.exists():
+        if not replace_existing:
+            raise FileExistsError(f"Mod folder already exists: {dest_dir}")
+        backup_path = backup_mod_folder(state, author, mod_name)
 
-        backup_path: Path | None = None
-        if dest_dir.exists():
-            if not replace_existing:
-                raise FileExistsError(f"Mod folder already exists: {dest_dir}")
-            backup_path = backup_mod_folder(state, author, mod_name)
-
-        dest_dir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(staged_mod), str(dest_dir))
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(staged_mod), str(dest_dir))
 
     # Verify author folder itself contains no .ini files.
     stray_inis = [
@@ -434,6 +428,36 @@ def install_mod_from_archive(
 
     sync = sync_symlinks(state)
     return entry, backup_path, sync
+
+
+def install_mod_from_archive(
+    state: AppState,
+    archive_path: Path,
+    author: str,
+    mod_name: str,
+    source: ModSource,
+    *,
+    replace_existing: bool = False,
+    preserve_assignment: bool = False,
+) -> tuple[ModEntry, Path | None, SyncResult]:
+    """Extract archive_path safely into mods_store/<author>/<mod_name>.
+
+    Extracts into staging before moving any existing mod to .backups, so a failed
+    extraction never alters existing store contents. Returns (entry, backup_path, sync_result).
+    """
+    extractors = ensure_extractors(state)
+    with tempfile.TemporaryDirectory(prefix="modman_install_") as tmp:
+        staged_mod = Path(tmp) / mod_name
+        extract_archive_to_dir(archive_path, staged_mod, extractors)
+        return install_staged_mod(
+            state,
+            staged_mod,
+            author,
+            mod_name,
+            source,
+            replace_existing=replace_existing,
+            preserve_assignment=preserve_assignment,
+        )
 
 
 @dataclass

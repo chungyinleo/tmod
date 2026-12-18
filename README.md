@@ -9,7 +9,7 @@ A zero-dependency Python (`curses`) terminal user interface for managing folder-
 - **Per-Character Exclusivity**: Only one mod per character can be enabled at a time—enabling another mod for the same character automatically disables and unlinks the previous one.
 - **Safe Flat Symlinks**: Active mods are symlinked as `<Mods>/<author>__<mod>` so mods from different authors never collide, while unmanaged files or folders in `<Mods>` are left untouched.
 - **Dual Views**: Switch anytime between **By Character** and **By Author** views (`Tab` or `v`), filter with `/`, and rescan for newly added or removed mods with `r`.
-- **GameBanana Downloads & Updates**: Paste a GameBanana mod URL (`d`), pick which file(s) to download, extract `.zip`/`.7z`/`.rar` using detected extractors (`7zz`, `unar`, `7z`, `7za`, `unrar`, `unzip`, stored in config on first launch), organize under `<mods_store>/<author>/<mod>`, and check for updates (`u` / `U`).
+- **GameBanana Downloads & Updates**: Paste one or many GameBanana mod URLs (`d`, `Enter` for a new line, `Enter` twice to start), download & extract in parallel using detected extractors (`7zz`, `unar`, `7z`, `7za`, `unrar`, `unzip`, stored in config on first launch), assign characters in completion order, organize under `<mods_store>/<author>/<mod>`, and check for updates (`u` / `U`).
 - **Backups**: Colliding or updated mods are backed up safely to `<mods_store>/.backups/<author>/<mod>__<timestamp>` and only cleaned when explicitly requested via `b`.
 
 ## Running
@@ -49,7 +49,7 @@ pip install --user .
 | `Tab` or `v` | Switch between **By Character** and **By Author** |
 | `a` | Assign / reassign mod to character or Always On |
 | `e` | Rename / merge current Character or Author group |
-| `d` | Download mod from a GameBanana URL |
+| `d` | Download one or many mods in parallel from GameBanana URLs |
 | `u` / `U` | Check selected mod / all tracked mods for updates |
 | `b` | View and clean backups in `.backups` |
 | `/` | Filter mods by name, author, or character |

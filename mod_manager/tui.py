@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import curses
 from dataclasses import dataclass
 from datetime import datetime
 import locale
 from pathlib import Path
+import queue
+import shutil
 import tempfile
+import threading
+import time
 from typing import Literal
 
-from .archive import ArchiveError, detect_extractors
+from .archive import ArchiveError, detect_extractors, extract_archive_to_dir
 from .gamebanana import (
     GBFile,
     GBModInfo,
@@ -33,6 +38,7 @@ from .manager import (
     find_character_collision,
     guess_character_for_mod,
     install_mod_from_archive,
+    install_staged_mod,
     list_backups,
     rename_character,
     rename_or_merge_author,
@@ -548,7 +554,7 @@ def _show_help(stdscr: curses.window) -> None:
             ("Esc", "Clear active filter"),
         ]),
         ("GameBanana & Backups", [
-            ("d", "Download mod from GameBanana URL"),
+            ("d", "Download one or many mods in parallel from GameBanana"),
             ("u / U", "Check selected mod / all tracked mods for updates"),
             ("b", "View and clean mod backups in .backups"),
         ]),
@@ -625,6 +631,7 @@ def _pick_gb_files(
     info: GBModInfo,
     highlight_newer_than: int = 0,
     installed_file_id: int = 0,
+    header_prefix: str = "",
 ) -> list[GBFile]:
     """Interactive multi-select picker for downloadable files on a GameBanana mod."""
     if not info.files:
@@ -650,7 +657,7 @@ def _pick_gb_files(
             stdscr,
             1,
             2,
-            f"GameBanana: {info.name}  by {info.author}",
+            f"{header_prefix}GameBanana: {info.name}  by {info.author}",
             _pair(PAIR_HEADER, curses.A_BOLD),
         )
         _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
@@ -836,6 +843,194 @@ def _show_extractor_settings(
             state.extractors = detect_extractors()
             state.extractors_checked = True
             save_state(state, config_path)
+
+
+def _prompt_multi_urls(stdscr: curses.window) -> list[str]:
+    """Multi-line URL input box.
+
+    Enter on a non-empty line opens a new line for pasting another URL.
+    Enter on an empty line (twice consecutively) or Ctrl+D starts downloading.
+    """
+    lines: list[str] = [""]
+    row = 0
+    scroll = 0
+    error = ""
+    pending_key: int | str | None = None
+
+    while True:
+        if pending_key is not None:
+            key: int | str = pending_key
+            pending_key = None
+        else:
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+            _safe_addstr(
+                stdscr,
+                1,
+                2,
+                "Download from GameBanana (Batch / Single)",
+                _pair(PAIR_HEADER, curses.A_BOLD),
+            )
+            _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+            _safe_addstr(
+                stdscr,
+                4,
+                2,
+                "Paste one or more GameBanana mod URLs (Enter = new line, Enter twice = download):",
+            )
+
+            box_top = 6
+            box_height = max(3, height - 10)
+            if row < scroll:
+                scroll = row
+            elif row >= scroll + box_height:
+                scroll = row - box_height + 1
+
+            for idx in range(scroll, min(len(lines), scroll + box_height)):
+                y = box_top + (idx - scroll)
+                prefix = f"{idx + 1:>2}. "
+                text = lines[idx]
+                avail = max(10, width - 8)
+                if idx == row:
+                    shown = text[-(avail - 1) :] if len(text) >= avail - 1 else text
+                    _safe_addstr(stdscr, y, 2, f"{prefix}{shown}_", _pair(PAIR_HEADER, curses.A_BOLD))
+                else:
+                    _safe_addstr(stdscr, y, 2, f"{prefix}{text}")
+
+            non_empty_count = sum(len(ln.split()) for ln in lines if ln.strip())
+            if error:
+                _safe_addstr(stdscr, height - 4, 2, error, _pair(PAIR_ERROR, curses.A_BOLD))
+            else:
+                _safe_addstr(
+                    stdscr,
+                    height - 4,
+                    2,
+                    f"URLs queued: {non_empty_count}",
+                    _pair(PAIR_ENABLED if non_empty_count else PAIR_DIM),
+                )
+
+            _safe_addstr(
+                stdscr,
+                height - 2,
+                2,
+                "Enter: New line | Enter x2 (empty line) / Ctrl+D: Download | ↑/↓: Line | Esc: Cancel",
+                _pair(PAIR_DIM, curses.A_DIM),
+            )
+            stdscr.refresh()
+            key = _read_key(stdscr)
+
+        if key == curses.KEY_RESIZE:
+            continue
+        if key == "ESC":
+            return []
+        if key == "\x04":  # Ctrl+D
+            urls = [tok for ln in lines for tok in ln.split() if tok.strip()]
+            if not urls:
+                error = "Paste at least one GameBanana URL first."
+                continue
+            return urls
+        if key == curses.KEY_UP:
+            row = max(0, row - 1)
+            error = ""
+        elif key == curses.KEY_DOWN:
+            row = min(len(lines) - 1, row + 1)
+            error = ""
+        elif key == "BACKSPACE":
+            error = ""
+            if lines[row]:
+                lines[row] = lines[row][:-1]
+            elif row > 0:
+                lines.pop(row)
+                row -= 1
+        elif key == "ENTER":
+            error = ""
+            if lines[row].strip():
+                row += 1
+                lines.insert(row, "")
+            else:
+                # Peek briefly to avoid premature submit during multi-line clipboard pastes with blank lines.
+                stdscr.timeout(25)
+                try:
+                    nxt = _read_key(stdscr)
+                except curses.error:
+                    nxt = None
+                finally:
+                    stdscr.timeout(-1)
+                if nxt is not None:
+                    pending_key = nxt
+                    continue
+                urls = [tok for ln in lines for tok in ln.split() if tok.strip()]
+                if not urls:
+                    error = "Paste at least one GameBanana URL first."
+                    continue
+                return urls
+        elif isinstance(key, str) and key.isprintable():
+            error = ""
+            lines[row] += key
+
+
+@dataclass
+class _DownloadJob:
+    idx: int
+    info: GBModInfo
+    gb_file: GBFile
+    author: str
+    mod_name: str
+    replace_existing: bool
+
+
+@dataclass
+class _DownloadOutcome:
+    job: _DownloadJob
+    tmp_dir: Path | None
+    staged_mod: Path | None
+    backup_path: Path | None = None
+    error: str = ""
+
+
+def _draw_parallel_progress(
+    stdscr: curses.window,
+    jobs: list[_DownloadJob],
+    status_map: dict[int, str],
+    done_count: int,
+) -> None:
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    _safe_addstr(
+        stdscr,
+        1,
+        2,
+        f"Downloading & Extracting in Parallel ({done_count}/{len(jobs)} finished)",
+        _pair(PAIR_HEADER, curses.A_BOLD),
+    )
+    _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+
+    max_rows = max(1, height - 6)
+    for idx, job in enumerate(jobs[:max_rows]):
+        y = 4 + idx
+        st = status_map.get(job.idx, "Queued...")
+        attr = _pair(PAIR_ENABLED) if st.startswith("Ready") or st.startswith("Installed") else (
+            _pair(PAIR_ERROR) if st.startswith("Failed") else _pair(PAIR_ALWAYS)
+        )
+        _safe_addstr(stdscr, y, 2, f"{job.author}/{job.mod_name}: {st}", attr)
+
+    if len(jobs) > max_rows:
+        _safe_addstr(
+            stdscr,
+            4 + max_rows,
+            2,
+            f"... and {len(jobs) - max_rows} more",
+            _pair(PAIR_DIM, curses.A_DIM),
+        )
+
+    _safe_addstr(
+        stdscr,
+        height - 2,
+        2,
+        "Character assignment prompts will open as each download finishes...",
+        _pair(PAIR_DIM, curses.A_DIM),
+    )
+    stdscr.refresh()
 
 
 class MainTUI:
@@ -1141,8 +1336,10 @@ class MainTUI:
         with tempfile.TemporaryDirectory(prefix="modman_dl_") as tmp_dl:
             archive_path = Path(tmp_dl) / gb_file.filename
             last_pct = [-1]
+            last_draw = [0.0]
 
             def _progress(read_bytes: int, total_bytes: int) -> None:
+                now = time.monotonic()
                 if total_bytes > 0:
                     pct = int(read_bytes * 100 / total_bytes)
                     if pct != last_pct[0] and (pct % 5 == 0 or pct == 100):
@@ -1152,7 +1349,8 @@ class MainTUI:
                             f"Downloading {info.name}",
                             f"{gb_file.filename} — {pct}% ({_format_size(read_bytes)} / {_format_size(total_bytes)})",
                         )
-                else:
+                elif now - last_draw[0] >= 0.12:
+                    last_draw[0] = now
                     _draw_busy(
                         self.stdscr,
                         f"Downloading {info.name}",
@@ -1187,101 +1385,268 @@ class MainTUI:
             return entry, backup_path
 
     def _handle_download(self) -> None:
-        raw_url = _prompt_text(
-            self.stdscr,
-            "Download from GameBanana",
-            "Paste a GameBanana mod URL (e.g. https://gamebanana.com/mods/123456):",
-            "URL:",
-        )
-        if not raw_url:
+        raw_urls = _prompt_multi_urls(self.stdscr)
+        if not raw_urls:
             return
 
-        try:
-            gb_mod_id = parse_gamebanana_url(raw_url)
-            _draw_busy(
+        mod_ids: list[int] = []
+        seen_ids: set[int] = set()
+        bad_urls: list[str] = []
+        for raw_url in raw_urls:
+            try:
+                mid = parse_gamebanana_url(raw_url)
+            except GameBananaError as exc:
+                bad_urls.append(f"{raw_url}: {exc}")
+                continue
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                mod_ids.append(mid)
+
+        if bad_urls and not mod_ids:
+            _show_message(self.stdscr, "Invalid GameBanana URL(s)", "\n".join(bad_urls[:6]), is_error=True)
+            self._set_status("Download aborted: no valid URLs.", warn=True)
+            return
+        if bad_urls:
+            _show_message(
                 self.stdscr,
-                "GameBanana",
-                f"Fetching metadata for mod {gb_mod_id}...",
+                "Skipped Invalid URL(s)",
+                f"Skipped {len(bad_urls)} invalid link(s); continuing with {len(mod_ids)} valid link(s).",
+                is_error=True,
             )
-            info = fetch_mod_info(gb_mod_id)
-        except GameBananaError as exc:
-            _show_message(self.stdscr, "GameBanana Error", str(exc), is_error=True)
-            self._set_status(str(exc), warn=True)
-            return
 
-        chosen_files = _pick_gb_files(self.stdscr, info)
-        if not chosen_files:
+        _draw_busy(
+            self.stdscr,
+            "GameBanana",
+            f"Fetching metadata for {len(mod_ids)} mod(s) in parallel...",
+        )
+        infos_by_id: dict[int, GBModInfo] = {}
+        fetch_errors: list[str] = []
+        with ThreadPoolExecutor(max_workers=min(6, len(mod_ids))) as pool:
+            future_map = {pool.submit(fetch_mod_info, mid): mid for mid in mod_ids}
+            for fut in as_completed(future_map):
+                mid = future_map[fut]
+                try:
+                    infos_by_id[mid] = fut.result()
+                except GameBananaError as exc:
+                    fetch_errors.append(f"mod {mid}: {exc}")
+
+        if fetch_errors and not infos_by_id:
+            _show_message(self.stdscr, "GameBanana Error", "; ".join(fetch_errors[:4]), is_error=True)
+            self._set_status(fetch_errors[0], warn=True)
+            return
+        if fetch_errors:
+            _show_message(
+                self.stdscr,
+                "Some Metadata Fetches Failed",
+                f"Failed: {'; '.join(fetch_errors[:4])}. Continuing with {len(infos_by_id)} mod(s).",
+                is_error=True,
+            )
+
+        ordered_infos = [infos_by_id[mid] for mid in mod_ids if mid in infos_by_id]
+        jobs: list[_DownloadJob] = []
+        planned_targets: set[tuple[str, str]] = set()
+
+        for info_idx, info in enumerate(ordered_infos, start=1):
+            prefix = f"[{info_idx}/{len(ordered_infos)}] " if len(ordered_infos) > 1 else ""
+            chosen_files = _pick_gb_files(self.stdscr, info, header_prefix=prefix)
+            if not chosen_files:
+                continue
+
+            author = sanitize_folder_name(info.author, "unknown_author")
+            base_mod = sanitize_folder_name(info.name, f"mod_{info.mod_id}")
+
+            for gb_file in chosen_files:
+                if len(chosen_files) == 1:
+                    mod_name = base_mod
+                else:
+                    stem = sanitize_folder_name(Path(gb_file.filename).stem, str(gb_file.file_id))
+                    mod_name = f"{base_mod}__{stem}"
+
+                replace_existing = False
+                while (author, mod_name) in planned_targets or (self.state.store_path / author / mod_name).exists():
+                    if (author, mod_name) in planned_targets:
+                        new_name = _prompt_text(
+                            self.stdscr,
+                            "Duplicate Target in Batch",
+                            f"Another queued download already targets {author}/{mod_name}. Enter a different name:",
+                            "Folder Name:",
+                            initial=f"{mod_name}_{gb_file.file_id}",
+                        )
+                        if not new_name:
+                            mod_name = ""
+                            break
+                        mod_name = sanitize_folder_name(new_name, mod_name)
+                        continue
+
+                    action = _resolve_collision(self.stdscr, author, mod_name)
+                    if action == "cancel":
+                        mod_name = ""
+                        break
+                    if action == "backup_replace":
+                        replace_existing = True
+                        break
+                    new_name = _prompt_text(
+                        self.stdscr,
+                        "Rename Downloaded Mod",
+                        f"Enter a new folder name under {author}/:",
+                        "Folder Name:",
+                        initial=mod_name,
+                    )
+                    if not new_name:
+                        mod_name = ""
+                        break
+                    mod_name = sanitize_folder_name(new_name, mod_name)
+
+                if not mod_name:
+                    continue
+
+                planned_targets.add((author, mod_name))
+                jobs.append(
+                    _DownloadJob(
+                        idx=len(jobs),
+                        info=info,
+                        gb_file=gb_file,
+                        author=author,
+                        mod_name=mod_name,
+                        replace_existing=replace_existing,
+                    )
+                )
+
+        if not jobs:
             self._set_status("Download cancelled.")
             return
 
-        author = sanitize_folder_name(info.author, "unknown_author")
-        base_mod = sanitize_folder_name(info.name, f"mod_{info.mod_id}")
+        extractors = ensure_extractors(self.state)
+        status_map: dict[int, str] = {j.idx: "Queued..." for j in jobs}
+        status_lock = threading.Lock()
+        result_queue: queue.Queue[_DownloadOutcome] = queue.Queue()
 
-        installed_entries: list[ModEntry] = []
-        backup_count = 0
+        def _worker(job: _DownloadJob) -> None:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="modman_pdl_"))
+            archive_path = tmp_dir / job.gb_file.filename
+            staged_mod = tmp_dir / "staged" / job.mod_name
+            last_update = [0.0]
 
-        for gb_file in chosen_files:
-            if len(chosen_files) == 1:
-                mod_name = base_mod
-            else:
-                stem = sanitize_folder_name(Path(gb_file.filename).stem, str(gb_file.file_id))
-                mod_name = f"{base_mod}__{stem}"
-
-            replace_existing = False
-            while (self.state.store_path / author / mod_name).exists():
-                action = _resolve_collision(self.stdscr, author, mod_name)
-                if action == "cancel":
-                    mod_name = ""
-                    break
-                if action == "backup_replace":
-                    replace_existing = True
-                    break
-                new_name = _prompt_text(
-                    self.stdscr,
-                    "Rename Downloaded Mod",
-                    f"Enter a new folder name under {author}/:",
-                    "Folder Name:",
-                    initial=mod_name,
-                )
-                if not new_name:
-                    mod_name = ""
-                    break
-                mod_name = sanitize_folder_name(new_name, mod_name)
-
-            if not mod_name:
-                continue
+            def _progress(read_bytes: int, total_bytes: int) -> None:
+                now = time.monotonic()
+                if now - last_update[0] < 0.12 and (total_bytes <= 0 or read_bytes < total_bytes):
+                    return
+                last_update[0] = now
+                if total_bytes > 0:
+                    pct = int(read_bytes * 100 / total_bytes)
+                    msg = f"Downloading {pct}% ({_format_size(read_bytes)} / {_format_size(total_bytes)})"
+                else:
+                    msg = f"Downloading {_format_size(read_bytes)}"
+                with status_lock:
+                    status_map[job.idx] = msg
 
             try:
-                res = self._download_and_install_gb_file(
-                    info,
-                    gb_file,
-                    author,
-                    mod_name,
-                    replace_existing=replace_existing,
-                    preserve_assignment=False,
-                )
+                with status_lock:
+                    status_map[job.idx] = "Connecting..."
+                download_file(job.gb_file.download_url, archive_path, progress_cb=_progress)
+                with status_lock:
+                    status_map[job.idx] = "Extracting..."
+                extract_archive_to_dir(archive_path, staged_mod, extractors)
+                with status_lock:
+                    status_map[job.idx] = "Ready for assignment"
+                result_queue.put(_DownloadOutcome(job=job, tmp_dir=tmp_dir, staged_mod=staged_mod))
             except (GameBananaError, ArchiveError, OSError) as exc:
-                _show_message(self.stdscr, "Download / Extract Failed", str(exc), is_error=True)
-                self._set_status(str(exc), warn=True)
-                continue
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                with status_lock:
+                    status_map[job.idx] = f"Failed: {exc}"
+                result_queue.put(_DownloadOutcome(job=job, tmp_dir=None, staged_mod=None, error=str(exc)))
 
-            if res is not None:
-                entry, backup_path = res
-                installed_entries.append(entry)
+        installed_count = 0
+        backup_count = 0
+        failures: list[str] = []
+        done_count = 0
+        total_jobs = len(jobs)
+
+        with ThreadPoolExecutor(max_workers=min(4, total_jobs)) as pool:
+            for job in jobs:
+                pool.submit(_worker, job)
+
+            while done_count < total_jobs:
+                outcome: _DownloadOutcome | None = None
+                while outcome is None:
+                    with status_lock:
+                        snapshot = dict(status_map)
+                    _draw_parallel_progress(self.stdscr, jobs, snapshot, done_count)
+                    try:
+                        outcome = result_queue.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+
+                done_count += 1
+                job = outcome.job
+                if outcome.error or outcome.staged_mod is None:
+                    failures.append(f"{job.author}/{job.mod_name}: {outcome.error}")
+                    continue
+
+                source = ModSource(
+                    provider="gamebanana",
+                    url=job.info.profile_url,
+                    mod_id=job.info.mod_id,
+                    file_id=job.gb_file.file_id,
+                    file_name=job.gb_file.filename,
+                    file_ts=job.gb_file.date_added,
+                    mod_ts=max(job.info.date_updated, job.info.date_modified),
+                    md5=job.gb_file.md5,
+                )
+                try:
+                    entry, backup_path, sync = install_staged_mod(
+                        self.state,
+                        outcome.staged_mod,
+                        job.author,
+                        job.mod_name,
+                        source=source,
+                        replace_existing=job.replace_existing,
+                        preserve_assignment=False,
+                    )
+                except (ArchiveError, OSError) as exc:
+                    failures.append(f"{job.author}/{job.mod_name}: {exc}")
+                    continue
+                finally:
+                    if outcome.tmp_dir is not None:
+                        shutil.rmtree(outcome.tmp_dir, ignore_errors=True)
+
+                with status_lock:
+                    status_map[job.idx] = "Installed"
+                installed_count += 1
                 if backup_path is not None:
                     backup_count += 1
+                if sync.warnings:
+                    self._set_status("; ".join(sync.warnings), warn=True)
                 save_state(self.state, self.config_path)
 
-        for entry in installed_entries:
-            if entry.is_unassigned:
-                prompt_assign_mod(self.stdscr, self.state, entry)
-                save_state(self.state, self.config_path)
+                if entry.is_unassigned:
+                    still_running = total_jobs - done_count - result_queue.qsize()
+                    if total_jobs > 1:
+                        prog = f"{installed_count}/{total_jobs}"
+                        if still_running > 0:
+                            prog += f" — {still_running} downloading"
+                    else:
+                        prog = ""
+                    prompt_assign_mod(self.stdscr, self.state, entry, progress_label=prog)
+                    save_state(self.state, self.config_path)
 
-        if installed_entries:
-            msg = f"Downloaded {len(installed_entries)} mod(s) by {author}"
+        if failures:
+            _show_message(
+                self.stdscr,
+                "Some Downloads Failed",
+                "; ".join(failures[:4]),
+                is_error=True,
+            )
+
+        if installed_count:
+            parts = [f"Downloaded {installed_count} mod(s)"]
             if backup_count:
-                msg += f" ({backup_count} backed up to .backups)"
-            self._set_status(msg + ".")
+                parts.append(f"{backup_count} backed up")
+            if failures:
+                parts.append(f"{len(failures)} failed")
+            self._set_status(", ".join(parts) + ".", warn=bool(failures))
+        elif failures:
+            self._set_status(failures[0], warn=True)
 
     def _apply_mod_update(self, mod: ModEntry, info: GBModInfo) -> bool:
         assert mod.source is not None

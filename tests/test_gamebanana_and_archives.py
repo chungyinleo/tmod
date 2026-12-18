@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 from mod_manager.archive import ArchiveError, detect_extractors, extract_archive_to_dir
@@ -22,11 +23,13 @@ from mod_manager.manager import (
     discover_and_merge,
     ensure_extractors,
     install_mod_from_archive,
+    install_staged_mod,
     list_backups,
     scan_store,
     toggle_mod,
 )
 from mod_manager.models import AppState, ModEntry, ModSource, load_state, save_state
+from mod_manager.tui import _prompt_multi_urls
 
 
 class GameBananaAndArchiveTests(unittest.TestCase):
@@ -289,6 +292,71 @@ class GameBananaAndArchiveTests(unittest.TestCase):
         self.assertEqual(removed_count, 1)
         self.assertGreater(freed, 0)
         self.assertEqual(list_backups(self.state), [])
+
+    def test_install_staged_mod_and_multi_url_prompt(self) -> None:
+        staged = self.root / "staged_mod"
+        staged.mkdir()
+        (staged / "mod.ini").write_text("[Staged]\n", encoding="utf-8")
+        src = ModSource(
+            provider="gamebanana",
+            url="https://gamebanana.com/mods/777",
+            mod_id=777,
+            file_id=888,
+            file_name="staged.zip",
+            file_ts=500,
+            mod_ts=500,
+        )
+        entry, backup, _ = install_staged_mod(
+            self.state, staged, "AuthorB", "StagedMod", src
+        )
+        self.assertIsNone(backup)
+        self.assertEqual(entry.mod_id, "AuthorB/StagedMod")
+        self.assertTrue((self.store / "AuthorB" / "StagedMod" / "mod.ini").is_file())
+
+        # Simulate typing two URLs separated by Enter, then Enter twice to submit
+        import curses as _curses
+
+        events: list[object] = (
+            list("https://gamebanana.com/mods/1")
+            + ["\n"]
+            + list("https://gamebanana.com/mods/2")
+            + ["\n", "\n"]
+        )
+
+        class _FakeWin:
+            def __init__(self, seq: list[object]) -> None:
+                self._seq = list(seq)
+                self._timeout = -1
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 80)
+
+            def erase(self) -> None:
+                pass
+
+            def refresh(self) -> None:
+                pass
+
+            def addstr(self, *_args, **_kwargs) -> None:
+                pass
+
+            def timeout(self, ms: int) -> None:
+                self._timeout = ms
+
+            def get_wch(self) -> object:
+                if not self._seq:
+                    raise _curses.error("no input")
+                if self._timeout >= 0:
+                    # Simulate interactive pause after second Enter (no buffered paste char)
+                    raise _curses.error("timed out")
+                return self._seq.pop(0)
+
+        with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
+            urls = _prompt_multi_urls(_FakeWin(events))  # type: ignore[arg-type]
+        self.assertEqual(
+            urls,
+            ["https://gamebanana.com/mods/1", "https://gamebanana.com/mods/2"],
+        )
 
 
 if __name__ == "__main__":
