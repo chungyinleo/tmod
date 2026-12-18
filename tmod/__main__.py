@@ -1,4 +1,4 @@
-"""Allow running via `python3 -m mod_manager`."""
+"""Allow running via `python3 -m tmod`."""
 
 from .cli import main
 

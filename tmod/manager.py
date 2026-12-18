@@ -554,7 +554,7 @@ def install_mod_from_archive(
     extraction never alters existing store contents. Returns (entry, backup_path, sync_result).
     """
     resolved_extractors = extractors if extractors is not None else detect_extractors()
-    with tempfile.TemporaryDirectory(prefix="modman_install_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tmod_install_") as tmp:
         staged_mod = Path(tmp) / mod_name
         extract_archive_to_dir(archive_path, staged_mod, resolved_extractors)
         return install_staged_mod(
@@ -578,7 +578,7 @@ def install_mod_from_folder(
     preserve_assignment: bool = False,
 ) -> tuple[ModEntry, Path | None, SyncResult]:
     """Copy an existing mod folder safely into mods_store/<author>/<mod_name>."""
-    with tempfile.TemporaryDirectory(prefix="modman_install_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tmod_install_") as tmp:
         staged_mod = Path(tmp) / mod_name
         stage_folder_to_dir(src_dir, staged_mod)
         return install_staged_mod(

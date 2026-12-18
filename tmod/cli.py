@@ -1,4 +1,4 @@
-"""Command-line entrypoint for mod_manager."""
+"""Command-line entrypoint for tmod."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .tui import launch_tui
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="modman",
+        prog="tmod",
         description="Simple Linux TUI mod manager using symlinks.",
     )
     parser.add_argument(

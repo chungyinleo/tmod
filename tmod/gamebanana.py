@@ -16,7 +16,7 @@ import urllib.request
 
 from .models import ModEntry
 
-USER_AGENT = "mod-manager/0.1 (Linux TUI)"
+USER_AGENT = "tmod/0.1 (Linux TUI)"
 _MOD_URL_RE = re.compile(r"^/mods/(?:download/)?(\d+)(?:/.*)?$")
 _CA_BUNDLE_CANDIDATES = (
     "/etc/ssl/certs/ca-certificates.crt",

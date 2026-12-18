@@ -158,7 +158,7 @@ def extract_archive_to_dir(
         raise ArchiveError(f"Destination already exists: {dest_mod_dir}")
 
     fmt = _archive_format(archive_path)
-    with tempfile.TemporaryDirectory(prefix="modman_stage_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tmod_stage_") as tmp:
         stage_dir = Path(tmp) / "stage"
         stage_dir.mkdir()
 
@@ -202,7 +202,7 @@ def stage_folder_to_dir(src_dir: Path, dest_mod_dir: Path) -> None:
     if dest_mod_dir.exists():
         raise ArchiveError(f"Destination already exists: {dest_mod_dir}")
 
-    with tempfile.TemporaryDirectory(prefix="modman_stage_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tmod_stage_") as tmp:
         stage_dir = Path(tmp) / "stage"
         shutil.copytree(src_dir, stage_dir, symlinks=True)
         _sanitize_extracted_tree(stage_dir)

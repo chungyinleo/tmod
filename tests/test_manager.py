@@ -1,4 +1,4 @@
-"""Unit tests for mod_manager core models and symlink management."""
+"""Unit tests for tmod core models and symlink management."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from mod_manager.manager import (
+from tmod.manager import (
     AuthorConflictResolution,
     apply_new_mod_selections,
     assign_mod,
@@ -25,8 +25,8 @@ from mod_manager.manager import (
     toggle_mod,
     toggle_staged_mod,
 )
-from mod_manager.models import ALWAYS_ON, AppState, ModEntry, ModSource, load_state, save_state
-from mod_manager.tui import MainTUI, _complete_dir_path, review_new_mods
+from tmod.models import ALWAYS_ON, AppState, ModEntry, ModSource, load_state, save_state
+from tmod.tui import MainTUI, _complete_dir_path, review_new_mods
 
 
 class ModManagerTests(unittest.TestCase):
@@ -464,7 +464,7 @@ class ModManagerTests(unittest.TestCase):
                 return self._seq.pop(0)
 
         cfg = self.root / "mods_data.json"
-        with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
+        with mock.patch("tmod.tui.curses.has_colors", return_value=False):
             cancel_res = review_new_mods(_SeqWin(["\x1b"]), self.state, new_ids, cfg)  # type: ignore[arg-type]
         self.assertIsNone(cancel_res)
         self.assertTrue(self.state.mods["author1/raiden_summer"].enabled)
@@ -477,7 +477,7 @@ class ModManagerTests(unittest.TestCase):
         # 0: group Always On, 1: author3/new_hud, 2: group Raiden, 3: author2/raiden_kimono, 4: author3/raiden_new_a, 5: author3/raiden_new_b
         # Initial cursor starts on row 1 (author3/new_hud). Move down 4 -> row 5 (author3/raiden_new_b).
         keys = ["a", "a", "j", "j", "j", "j", " ", "\n"]
-        with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
+        with mock.patch("tmod.tui.curses.has_colors", return_value=False):
             confirm_res = review_new_mods(_SeqWin(keys), self.state, new_ids, cfg)  # type: ignore[arg-type]
         assert confirm_res is not None
         enabled_ids, disabled_others, _ = confirm_res

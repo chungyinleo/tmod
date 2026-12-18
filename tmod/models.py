@@ -1,4 +1,4 @@
-"""Data models and JSON persistence for mod_manager."""
+"""Data models and JSON persistence for tmod."""
 
 from __future__ import annotations
 
@@ -17,14 +17,14 @@ GAME_DATA_FILENAME = "mods_data.json"
 
 
 def default_config_dir() -> Path:
-    """Return the base XDG config directory for mod_manager."""
+    """Return the base XDG config directory for tmod."""
     xdg_home = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg_home).expanduser() if xdg_home else Path.home() / ".config"
-    return base / "mod_manager"
+    return base / "tmod"
 
 
 def default_config_path() -> Path:
-    """Return the common config.json path for mod_manager."""
+    """Return the common config.json path for tmod."""
     return default_config_dir() / "config.json"
 
 

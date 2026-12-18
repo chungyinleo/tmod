@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mod-manager"
+name = "tmod"
 version = "0.1.0"
 description = "A simple Linux TUI mod manager using symlinks"
 readme = "README.md"
@@ -11,8 +11,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-mod-manager = "mod_manager.cli:main"
-modman = "mod_manager.cli:main"
+tmod = "tmod.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["mod_manager*"]
+include = ["tmod*"]

@@ -9,9 +9,9 @@ import unittest
 from unittest import mock
 import zipfile
 
-from mod_manager.gamebanana import GBFile, GBModInfo, GameBananaUnavailableError
-from mod_manager.manager import find_missing_mods, scan_store, sync_symlinks
-from mod_manager.models import (
+from tmod.gamebanana import GBFile, GBModInfo, GameBananaUnavailableError
+from tmod.manager import find_missing_mods, scan_store, sync_symlinks
+from tmod.models import (
     AppState,
     CommonConfig,
     ModEntry,
@@ -27,7 +27,7 @@ from mod_manager.models import (
     save_common_config,
     save_state,
 )
-from mod_manager.tui import _recover_missing_mods
+from tmod.tui import _recover_missing_mods
 
 
 class MultiGameTests(unittest.TestCase):
@@ -175,11 +175,11 @@ class MultiGameTests(unittest.TestCase):
             return dest_path
 
         with (
-            mock.patch("mod_manager.tui._show_missing_mods_dialog", return_value=True),
-            mock.patch("mod_manager.tui._draw_busy"),
-            mock.patch("mod_manager.tui._draw_parallel_progress"),
-            mock.patch("mod_manager.tui.fetch_mod_info", side_effect=_fake_fetch),
-            mock.patch("mod_manager.tui.download_file", side_effect=_fake_download),
+            mock.patch("tmod.tui._show_missing_mods_dialog", return_value=True),
+            mock.patch("tmod.tui._draw_busy"),
+            mock.patch("tmod.tui._draw_parallel_progress"),
+            mock.patch("tmod.tui.fetch_mod_info", side_effect=_fake_fetch),
+            mock.patch("tmod.tui.download_file", side_effect=_fake_download),
         ):
             restored, pruned_unavail, pruned_other = _recover_missing_mods(
                 stdscr=None,  # type: ignore[arg-type]

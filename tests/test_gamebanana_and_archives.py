@@ -9,15 +9,15 @@ import unittest
 from unittest import mock
 import zipfile
 
-from mod_manager.archive import ArchiveError, archive_stem, detect_extractors, extract_archive_to_dir
-from mod_manager.gamebanana import (
+from tmod.archive import ArchiveError, archive_stem, detect_extractors, extract_archive_to_dir
+from tmod.gamebanana import (
     GameBananaError,
     evaluate_mod_update,
     parse_gamebanana_url,
     parse_mod_profile_payload,
     sanitize_folder_name,
 )
-from mod_manager.manager import (
+from tmod.manager import (
     assign_mod,
     clean_backups,
     discover_and_merge,
@@ -31,7 +31,7 @@ from mod_manager.manager import (
     scan_store,
     toggle_mod,
 )
-from mod_manager.models import (
+from tmod.models import (
     AppState,
     CommonConfig,
     ModEntry,
@@ -41,7 +41,7 @@ from mod_manager.models import (
     save_common_config,
     save_state,
 )
-from mod_manager.tui import _prompt_multi_urls, prompt_pick_author
+from tmod.tui import _prompt_multi_urls, prompt_pick_author
 
 
 class GameBananaAndArchiveTests(unittest.TestCase):
@@ -363,7 +363,7 @@ class GameBananaAndArchiveTests(unittest.TestCase):
                     raise _curses.error("timed out")
                 return self._seq.pop(0)
 
-        with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
+        with mock.patch("tmod.tui.curses.has_colors", return_value=False):
             urls = _prompt_multi_urls(_FakeWin(events))  # type: ignore[arg-type]
         self.assertEqual(
             urls,
@@ -455,7 +455,7 @@ class GameBananaAndArchiveTests(unittest.TestCase):
             def get_wch(self) -> str:
                 return "\n"
 
-        with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
+        with mock.patch("tmod.tui.curses.has_colors", return_value=False):
             chosen_author = prompt_pick_author(
                 _EnterWin(),  # type: ignore[arg-type]
                 self.state,

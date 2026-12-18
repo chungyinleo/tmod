@@ -1,11 +1,11 @@
-# Mod Manager (Linux TUI)
+# tmod (Linux TUI)
 
 A zero-dependency Python (`curses`) terminal user interface for managing folder-based game mods (such as 3DMigoto / XXMI) on Linux using symlinks.
 
 ## Features
 
 - **Folder Setup**: Prompts on first run for your **Mods Store** directory (`<store>/<author>/<mod>/`) and your mod loader's **Mods** directory, with `Tab` directory completion.
-- **Multi-Game Support**: Manage multiple games (`m` to switch or add games), opening directly to the last used game. Shared settings (`games`, `last_game`, `last_import_path`, `last_import_author`, `extractors`) live in `~/.config/mod_manager/config.json`, while each game's loader `mods_dir`, characters, and mods live inside that game's store at `<mods_store>/mods_data.json`. Existing legacy single-game `config.json` files are migrated automatically on launch.
+- **Multi-Game Support**: Manage multiple games (`m` to switch or add games), opening directly to the last used game. Shared settings (`games`, `last_game`, `last_import_path`, `last_import_author`, `extractors`) live in `~/.config/tmod/config.json`, while each game's loader `mods_dir`, characters, and mods live inside that game's store at `<mods_store>/mods_data.json`. Existing legacy single-game `config.json` files are migrated automatically on launch.
 - **First-Launch & New-Mod Assignment Wizard**: Assign each mod to an existing character (auto-matched from folder/archive name), create a new character, or mark it **Always On** (not tied to a character). After adding/assigning new mods, a confirmation review screen lets you toggle them by character (enforcing 1 active mod per character, `a` to toggle all) before any symlinks or existing active mods are changed.
 - **Per-Character Exclusivity**: Only one mod per character can be enabled at a time—enabling another mod for the same character automatically disables and unlinks the previous one.
 - **Safe Flat Symlinks**: Active mods are symlinked as `<Mods>/<author>__<mod>` so mods from different authors never collide, while unmanaged files or folders in `<Mods>` are left untouched.
@@ -21,10 +21,10 @@ No third-party dependencies are required (Python 3.10+ standard library only).
 Run directly from the repository:
 
 ```bash
-python3 -m mod_manager
+python3 -m tmod
 ```
 
-Or install as a CLI tool (`modman` / `mod-manager`):
+Or install as a CLI tool (`tmod`):
 
 ```bash
 uv tool install .

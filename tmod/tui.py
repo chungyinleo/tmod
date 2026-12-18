@@ -1,4 +1,4 @@
-"""Curses-based terminal user interface for mod_manager."""
+"""Curses-based terminal user interface for tmod."""
 
 from __future__ import annotations
 
@@ -312,7 +312,7 @@ def run_store_path_setup(
     while True:
         val = _prompt_text(
             stdscr,
-            "Mod Manager — Mods Store Folder",
+            "tmod — Mods Store Folder",
             "Enter the folder where mods are stored (organized as <store>/<author>/<mod>).",
             "Mods Store Folder:",
             initial=store_input,
@@ -343,7 +343,7 @@ def run_loader_path_setup(
     while True:
         val = _prompt_text(
             stdscr,
-            "Mod Manager — Loader Mods Folder",
+            "tmod — Loader Mods Folder",
             "Enter the mod loader's Mods folder where active mods should be symlinked.",
             "Loader Mods Folder:",
             initial=mods_input,
@@ -859,7 +859,7 @@ def _show_help(stdscr: curses.window) -> None:
 
     stdscr.erase()
     height, width = stdscr.getmaxyx()
-    _safe_addstr(stdscr, 1, 2, "Mod Manager — Keybindings", _pair(PAIR_HEADER, curses.A_BOLD))
+    _safe_addstr(stdscr, 1, 2, "tmod — Keybindings", _pair(PAIR_HEADER, curses.A_BOLD))
     _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
 
     y = 4
@@ -1722,7 +1722,7 @@ class MainTUI:
         view_label = "By Character" if self.view_mode == "character" else "By Author"
 
         game_tag = f"[{self.game_name}] " if self.game_name else ""
-        title = f"Mod Manager {game_tag}[{view_label}]"
+        title = f"tmod {game_tag}[{view_label}]"
         stats = f"{active_mods}/{total_mods} active | {num_chars} chars"
         _safe_addstr(self.stdscr, 0, 1, title, _pair(PAIR_HEADER, curses.A_BOLD))
         if width > len(title) + len(stats) + 4:
@@ -1923,7 +1923,7 @@ class MainTUI:
         preserve_assignment: bool = False,
     ) -> tuple[ModEntry, Path | None] | None:
         """Download a single GBFile and extract it into mods_store/<author>/<mod_name>."""
-        with tempfile.TemporaryDirectory(prefix="modman_dl_") as tmp_dl:
+        with tempfile.TemporaryDirectory(prefix="tmod_dl_") as tmp_dl:
             archive_path = Path(tmp_dl) / gb_file.filename
             last_pct = [-1]
             last_draw = [0.0]
@@ -2116,7 +2116,7 @@ class MainTUI:
         result_queue: queue.Queue[_DownloadOutcome] = queue.Queue()
 
         def _worker(job: _DownloadJob) -> None:
-            tmp_dir = Path(tempfile.mkdtemp(prefix="modman_pdl_"))
+            tmp_dir = Path(tempfile.mkdtemp(prefix="tmod_pdl_"))
             archive_path = tmp_dir / job.gb_file.filename
             staged_mod = tmp_dir / "staged" / job.mod_name
             last_update = [0.0]
@@ -3457,7 +3457,7 @@ def _recover_missing_mods(
             result_queue: queue.Queue[_DownloadOutcome] = queue.Queue()
 
             def _worker(job: _DownloadJob) -> None:
-                tmp_dir = Path(tempfile.mkdtemp(prefix="modman_rec_"))
+                tmp_dir = Path(tempfile.mkdtemp(prefix="tmod_rec_"))
                 archive_path = tmp_dir / job.gb_file.filename
                 staged_mod = tmp_dir / "staged" / job.mod_name
                 last_update = [0.0]
