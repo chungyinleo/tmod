@@ -65,3 +65,9 @@ pip install --user .
 | `s` | Settings (folder paths & archive extractors) |
 | `?` or `h` | Show help |
 | `q` | Quit |
+
+## License
+
+Copyright (C) 2026 leo.ng
+
+This project is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** — any derivative works distributed must also remain open source under the same license. See [LICENSE](LICENSE) for full terms.

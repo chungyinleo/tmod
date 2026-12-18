@@ -7,8 +7,12 @@ name = "tmod"
 version = "0.1.0"
 description = "A simple Linux TUI mod manager using symlinks"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
+classifiers = [
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+]
 
 [project.scripts]
 tmod = "tmod.cli:main"
