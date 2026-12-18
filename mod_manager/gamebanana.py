@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import gzip
 import json
+import os
 from pathlib import Path
 import re
+import ssl
 from typing import Callable
 import urllib.error
 import urllib.parse
@@ -16,6 +18,24 @@ from .models import ModEntry
 
 USER_AGENT = "mod-manager/0.1 (Linux TUI)"
 _MOD_URL_RE = re.compile(r"^/mods/(?:download/)?(\d+)(?:/.*)?$")
+_CA_BUNDLE_CANDIDATES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+)
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Create an SSLContext that falls back to NixOS/Linux CA bundles if cafile is unset."""
+    ctx = ssl.create_default_context()
+    if os.environ.get("SSL_CERT_FILE") or ssl.get_default_verify_paths().cafile:
+        return ctx
+    for candidate in _CA_BUNDLE_CANDIDATES:
+        if Path(candidate).is_file():
+            ctx.load_verify_locations(cafile=candidate)
+            return ctx
+    return ctx
 
 
 class GameBananaError(RuntimeError):
@@ -101,7 +121,7 @@ def _fetch_json(url: str, timeout: float = 15.0) -> dict:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
             raw = resp.read()
             if resp.headers.get("Content-Encoding", "").lower() == "gzip":
                 raw = gzip.decompress(raw)
@@ -182,7 +202,7 @@ def download_file(
     """Stream a remote file to dest_path, optionally reporting (bytes_read, total_bytes)."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
             total = int(resp.headers.get("Content-Length") or 0)
             downloaded = 0
             with dest_path.open("wb") as out:
