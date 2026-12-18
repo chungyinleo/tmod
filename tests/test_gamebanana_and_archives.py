@@ -1,0 +1,295 @@
+"""Unit tests for GameBanana parsing, archive extraction, backups, and updates."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import zipfile
+
+from mod_manager.archive import ArchiveError, detect_extractors, extract_archive_to_dir
+from mod_manager.gamebanana import (
+    GameBananaError,
+    evaluate_mod_update,
+    parse_gamebanana_url,
+    parse_mod_profile_payload,
+    sanitize_folder_name,
+)
+from mod_manager.manager import (
+    assign_mod,
+    clean_backups,
+    discover_and_merge,
+    ensure_extractors,
+    install_mod_from_archive,
+    list_backups,
+    scan_store,
+    toggle_mod,
+)
+from mod_manager.models import AppState, ModEntry, ModSource, load_state, save_state
+
+
+class GameBananaAndArchiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = self.root / "mods_store"
+        self.mods_dir = self.root / "Mods"
+        self.store.mkdir()
+        self.mods_dir.mkdir()
+        self.state = AppState(mods_store=str(self.store), mods_dir=str(self.mods_dir))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_parse_gamebanana_url_and_sanitize(self) -> None:
+        self.assertEqual(parse_gamebanana_url("https://gamebanana.com/mods/500000"), 500000)
+        self.assertEqual(parse_gamebanana_url("www.gamebanana.com/mods/download/12345"), 12345)
+        self.assertEqual(parse_gamebanana_url("https://gamebanana.com/mods/999#FileInfo_1"), 999)
+        with self.assertRaises(GameBananaError):
+            parse_gamebanana_url("https://nexusmods.com/mods/123")
+        with self.assertRaises(GameBananaError):
+            parse_gamebanana_url("https://gamebanana.com/tools/123")
+
+        self.assertEqual(sanitize_folder_name("../bad:name/here"), "_bad_name_here")
+        self.assertEqual(sanitize_folder_name(".hidden_name"), "hidden_name")
+        self.assertEqual(sanitize_folder_name("..."), "unnamed")
+
+    def test_parse_payload_and_update_detection(self) -> None:
+        payload = {
+            "_idRow": 500000,
+            "_sName": "Cool Mod",
+            "_aSubmitter": {"_sName": "AuthorA"},
+            "_sProfileUrl": "https://gamebanana.com/mods/500000",
+            "_tsDateAdded": 1000,
+            "_tsDateModified": 1500,
+            "_tsDateUpdated": 2000,
+            "_aFiles": [
+                {
+                    "_idRow": 10,
+                    "_sFile": "cool_v1.7z",
+                    "_nFilesize": 100,
+                    "_sDownloadUrl": "https://gamebanana.com/dl/10",
+                    "_tsDateAdded": 1000,
+                    "_bIsArchived": True,
+                    "_sDescription": "Old",
+                },
+                {
+                    "_idRow": 11,
+                    "_sFile": "cool_v2.7z",
+                    "_nFilesize": 200,
+                    "_sDownloadUrl": "https://gamebanana.com/dl/11",
+                    "_tsDateAdded": 2000,
+                    "_bIsArchived": False,
+                    "_sDescription": "Latest",
+                },
+            ],
+        }
+        info = parse_mod_profile_payload(payload, 500000)
+        self.assertEqual(info.author, "AuthorA")
+        self.assertEqual(info.files[0].file_id, 11)  # active first
+
+        old_mod = ModEntry(
+            author="AuthorA",
+            name="Cool Mod",
+            category="Raiden",
+            enabled=True,
+            source=ModSource(
+                provider="gamebanana",
+                url=info.profile_url,
+                mod_id=500000,
+                file_id=10,
+                file_name="cool_v1.7z",
+                file_ts=1000,
+                mod_ts=1000,
+            ),
+        )
+        upd = evaluate_mod_update(old_mod, info)
+        self.assertTrue(upd.has_update)
+        self.assertEqual([f.file_id for f in upd.newer_files], [11])
+
+        current_mod = ModEntry(
+            author="AuthorA",
+            name="Cool Mod",
+            category="Raiden",
+            enabled=True,
+            source=ModSource(
+                provider="gamebanana",
+                url=info.profile_url,
+                mod_id=500000,
+                file_id=11,
+                file_name="cool_v2.7z",
+                file_ts=2000,
+                mod_ts=2000,
+            ),
+        )
+        up_to_date = evaluate_mod_update(current_mod, info)
+        self.assertFalse(up_to_date.has_update)
+
+    def test_extractor_detection_and_config_roundtrip(self) -> None:
+        extractors = ensure_extractors(self.state)
+        self.assertTrue(self.state.extractors_checked)
+        self.assertIn("zip", extractors)
+        # Verify 7zz / unar detection when present in environment
+        detected = detect_extractors()
+        self.assertEqual(extractors, detected)
+
+        cfg = self.root / "config.json"
+        save_state(self.state, cfg)
+        reloaded = load_state(cfg)
+        assert reloaded is not None
+        self.assertTrue(reloaded.extractors_checked)
+        self.assertEqual(reloaded.extractors, extractors)
+
+    def test_zip_extraction_no_ini_in_author_dir_and_path_traversal_blocked(self) -> None:
+        # Case 1: Archive has loose mod.ini at archive root
+        z_loose = self.root / "loose.zip"
+        with zipfile.ZipFile(z_loose, "w") as zf:
+            zf.writestr("mod.ini", "[TextureOverride]\n")
+            zf.writestr("sub/nested.ini", "[Nested]\n")
+
+        dest1 = self.store / "AuthorA" / "LooseMod"
+        extract_archive_to_dir(z_loose, dest1, {"zip": "builtin"})
+        self.assertTrue((dest1 / "mod.ini").is_file())
+        self.assertTrue((dest1 / "sub" / "nested.ini").is_file())
+        self.assertEqual(
+            [p for p in (self.store / "AuthorA").iterdir() if p.is_file()],
+            [],
+        )
+
+        # Case 2: Archive has single wrapper directory
+        z_wrap = self.root / "wrapped.zip"
+        with zipfile.ZipFile(z_wrap, "w") as zf:
+            zf.writestr("WrapperFolder/mod.ini", "[Wrapped]\n")
+
+        dest2 = self.store / "AuthorA" / "WrappedMod"
+        extract_archive_to_dir(z_wrap, dest2, {"zip": "builtin"})
+        self.assertTrue((dest2 / "mod.ini").is_file())
+        self.assertFalse((dest2 / "WrapperFolder").exists())
+
+        # Case 3: Path traversal blocked
+        z_evil = self.root / "evil.zip"
+        with zipfile.ZipFile(z_evil, "w") as zf:
+            zf.writestr("../escape.ini", "bad")
+        with self.assertRaises(ArchiveError):
+            extract_archive_to_dir(z_evil, self.store / "AuthorA" / "EvilMod", {"zip": "builtin"})
+
+    def test_7zz_extraction_if_available(self) -> None:
+        extractors = ensure_extractors(self.state)
+        cmd_7z = extractors.get("7z")
+        if not cmd_7z:
+            self.skipTest("No 7z extractor installed")
+
+        src_dir = self.root / "pack_src" / "InnerMod"
+        src_dir.mkdir(parents=True)
+        (src_dir / "mod.ini").write_text("[Test7z]\n", encoding="utf-8")
+
+        archive_7z = self.root / "sample.7z"
+        subprocess.run(
+            [cmd_7z, "a", str(archive_7z), str(src_dir)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        dest = self.store / "Author7z" / "Mod7z"
+        extract_archive_to_dir(archive_7z, dest, extractors)
+        self.assertTrue((dest / "mod.ini").is_file())
+
+    def test_install_update_backup_and_clean(self) -> None:
+        ensure_extractors(self.state)
+        z_v1 = self.root / "v1.zip"
+        with zipfile.ZipFile(z_v1, "w") as zf:
+            zf.writestr("mod.ini", "version=1\n")
+
+        src_v1 = ModSource(
+            provider="gamebanana",
+            url="https://gamebanana.com/mods/100",
+            mod_id=100,
+            file_id=1,
+            file_name="v1.zip",
+            file_ts=1000,
+            mod_ts=1000,
+        )
+        entry, backup1, _ = install_mod_from_archive(
+            self.state, z_v1, "AuthorA", "MyMod", src_v1
+        )
+        self.assertIsNone(backup1)
+        assign_mod(self.state, entry.mod_id, "Raiden")
+        toggle_mod(self.state, entry.mod_id)
+        self.assertTrue(self.state.mods[entry.mod_id].enabled)
+        self.assertTrue((self.mods_dir / "AuthorA__MyMod").is_symlink())
+
+        # Collision without replace_existing raises FileExistsError
+        with self.assertRaises(FileExistsError):
+            install_mod_from_archive(self.state, z_v1, "AuthorA", "MyMod", src_v1)
+
+        # Failed extraction during update must NOT touch existing mod or create backup
+        bad_zip = self.root / "corrupt.zip"
+        bad_zip.write_text("not a zip", encoding="utf-8")
+        with self.assertRaises(Exception):
+            install_mod_from_archive(
+                self.state,
+                bad_zip,
+                "AuthorA",
+                "MyMod",
+                src_v1,
+                replace_existing=True,
+                preserve_assignment=True,
+            )
+        self.assertEqual(list_backups(self.state), [])
+        self.assertEqual(
+            (self.store / "AuthorA" / "MyMod" / "mod.ini").read_text(encoding="utf-8"),
+            "version=1\n",
+        )
+
+        # Successful update backs up v1, preserves character & enabled state, keeps symlink valid
+        z_v2 = self.root / "v2.zip"
+        with zipfile.ZipFile(z_v2, "w") as zf:
+            zf.writestr("mod.ini", "version=2\n")
+        src_v2 = ModSource(
+            provider="gamebanana",
+            url="https://gamebanana.com/mods/100",
+            mod_id=100,
+            file_id=2,
+            file_name="v2.zip",
+            file_ts=2000,
+            mod_ts=2000,
+        )
+        updated, backup2, _ = install_mod_from_archive(
+            self.state,
+            z_v2,
+            "AuthorA",
+            "MyMod",
+            src_v2,
+            replace_existing=True,
+            preserve_assignment=True,
+        )
+        self.assertIsNotNone(backup2)
+        self.assertEqual(updated.category, "Raiden")
+        self.assertTrue(updated.enabled)
+        self.assertEqual(updated.source.file_id if updated.source else None, 2)
+        self.assertEqual(
+            (self.store / "AuthorA" / "MyMod" / "mod.ini").read_text(encoding="utf-8"),
+            "version=2\n",
+        )
+        self.assertTrue((self.mods_dir / "AuthorA__MyMod").is_symlink())
+
+        # .backups is ignored by scan_store / discover_and_merge
+        self.assertEqual(scan_store(self.store), [("AuthorA", "MyMod")])
+        added, removed = discover_and_merge(self.state)
+        self.assertEqual((added, removed), ([], []))
+
+        backups = list_backups(self.state)
+        self.assertEqual(len(backups), 1)
+        self.assertTrue((backups[0].path / "mod.ini").is_file())
+
+        # Explicit cleanup deletes backups
+        removed_count, freed = clean_backups(self.state)
+        self.assertEqual(removed_count, 1)
+        self.assertGreater(freed, 0)
+        self.assertEqual(list_backups(self.state), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

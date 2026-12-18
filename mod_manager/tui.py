@@ -4,18 +4,36 @@ from __future__ import annotations
 
 import curses
 from dataclasses import dataclass
+from datetime import datetime
 import locale
 from pathlib import Path
+import tempfile
 from typing import Literal
 
+from .archive import ArchiveError, detect_extractors
+from .gamebanana import (
+    GBFile,
+    GBModInfo,
+    GameBananaError,
+    UpdateCheckResult,
+    check_mod_update,
+    download_file,
+    fetch_mod_info,
+    parse_gamebanana_url,
+    sanitize_folder_name,
+)
 from .manager import (
     assign_mod,
+    clean_backups,
     discover_and_merge,
+    ensure_extractors,
+    install_mod_from_archive,
+    list_backups,
     sync_symlinks,
     toggle_mod,
     unassigned_mods,
 )
-from .models import ALWAYS_ON, AppState, ModEntry, save_state
+from .models import ALWAYS_ON, AppState, ModEntry, ModSource, make_mod_id, save_state
 
 ViewMode = Literal["character", "author"]
 
@@ -356,7 +374,7 @@ def prompt_assign_mod(
                 stdscr,
                 list_top,
                 2,
-                f"Filter characters: {filter_text}",
+                f"Filter characters: {filter_text}  (Esc to clear)",
                 _pair(PAIR_ALWAYS),
             )
             list_top += 2
@@ -365,7 +383,7 @@ def prompt_assign_mod(
                 stdscr,
                 list_top,
                 2,
-                "Choose a category (type to filter existing characters):",
+                "Choose a category (press / to filter existing characters):",
                 _pair(PAIR_DIM),
             )
             list_top += 1
@@ -395,34 +413,50 @@ def prompt_assign_mod(
             _safe_addstr(stdscr, y, 2, text, attr)
 
         if wizard_mode:
-            footer = "↑/↓: Move | Enter: Select | Ctrl+N: New Char | Ctrl+S: Skip | Esc/Ctrl+Q: Save & Exit Wizard"
+            footer = "↑/↓ or j/k: Move | Enter: Select | /: Filter | n: New Char | s: Skip | Esc/q: Exit Wizard"
         else:
-            footer = "↑/↓: Move | Enter: Select | Ctrl+N: New Char | Esc: Cancel"
+            footer = "↑/↓ or j/k: Move | Enter: Select | /: Filter | n: New Char | Esc/q: Cancel"
         _safe_addstr(stdscr, height - 2, 2, footer, _pair(PAIR_DIM, curses.A_DIM))
         stdscr.refresh()
 
         key = _read_key(stdscr)
         if key == curses.KEY_RESIZE:
             continue
-        if key in (curses.KEY_UP,):
+        if key in (curses.KEY_UP, "k"):
             cursor = max(0, cursor - 1)
-        elif key in (curses.KEY_DOWN,):
+        elif key in (curses.KEY_DOWN, "j"):
             cursor = min(len(options) - 1, cursor + 1)
         elif key == curses.KEY_PPAGE:
             cursor = max(0, cursor - list_height)
         elif key == curses.KEY_NPAGE:
             cursor = min(len(options) - 1, cursor + list_height)
+        elif key == "g":
+            cursor = 0
+        elif key == "G":
+            cursor = max(0, len(options) - 1)
         elif key == "ESC":
             if filter_text:
                 filter_text = ""
                 cursor = 0
             else:
                 return "quit" if wizard_mode else "cancelled"
-        elif key == "\x11" and wizard_mode:  # Ctrl+Q
-            return "quit"
-        elif key == "\x13" and wizard_mode:  # Ctrl+S
+        elif key in ("\x11", "q", "Q"):  # Ctrl+Q or q
+            return "quit" if wizard_mode else "cancelled"
+        elif key in ("\x13", "s", "S") and wizard_mode:  # Ctrl+S or s
             return "skipped"
-        elif key == "\x0e":  # Ctrl+N
+        elif key == "/":
+            new_filter = _prompt_text(
+                stdscr,
+                "Filter Characters",
+                "Filter existing characters (empty to clear):",
+                "Filter:",
+                initial=filter_text,
+                allow_empty=True,
+            )
+            if new_filter is not None:
+                filter_text = new_filter
+                cursor = 2 if len(chars) > 0 else 0
+        elif key in ("\x0e", "n", "N"):  # Ctrl+N or n
             new_name = _prompt_text(
                 stdscr,
                 "New Character",
@@ -455,10 +489,6 @@ def prompt_assign_mod(
             else:
                 assign_mod(state, mod.mod_id, label)
                 return "assigned"
-        elif isinstance(key, str) and key.isprintable():
-            filter_text += key
-            # Jump cursor to first matching character if any
-            cursor = 2 if len(options) > 2 else 0
 
 
 def run_assignment_wizard(
@@ -498,10 +528,15 @@ def _show_help(stdscr: curses.window) -> None:
             ("/", "Filter mods by name, author, or character"),
             ("Esc", "Clear active filter"),
         ]),
+        ("GameBanana & Backups", [
+            ("d", "Download mod from GameBanana URL"),
+            ("u / U", "Check selected mod / all tracked mods for updates"),
+            ("b", "View and clean mod backups in .backups"),
+        ]),
         ("Library & Config", [
             ("r", "Rescan store folder for new or removed mods"),
             ("w", "Run assignment wizard for any unassigned mods"),
-            ("s", "Edit Mods Store & Loader Mods folder paths"),
+            ("s", "Settings (folder paths & archive extractors)"),
             ("q", "Quit"),
         ]),
     ]
@@ -529,6 +564,251 @@ def _show_help(stdscr: curses.window) -> None:
     _read_key(stdscr)
 
 
+def _format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _format_ts(ts: int | float) -> str:
+    if ts <= 0:
+        return "unknown"
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def _draw_busy(stdscr: curses.window, title: str, message: str) -> None:
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    _safe_addstr(stdscr, 1, 2, title, _pair(PAIR_HEADER, curses.A_BOLD))
+    _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+    _safe_addstr(stdscr, 5, 2, message, _pair(PAIR_ALWAYS, curses.A_BOLD))
+    _safe_addstr(stdscr, height - 2, 2, "Please wait...", _pair(PAIR_DIM, curses.A_DIM))
+    stdscr.refresh()
+
+
+def _show_message(stdscr: curses.window, title: str, message: str, is_error: bool = False) -> None:
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    _safe_addstr(stdscr, 1, 2, title, _pair(PAIR_ERROR if is_error else PAIR_HEADER, curses.A_BOLD))
+    _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+    _safe_addstr(stdscr, 4, 2, message, _pair(PAIR_ERROR if is_error else 0))
+    _safe_addstr(stdscr, height - 2, 2, "Press any key to continue...", _pair(PAIR_DIM, curses.A_DIM))
+    stdscr.refresh()
+    _read_key(stdscr)
+
+
+def _pick_gb_files(
+    stdscr: curses.window,
+    info: GBModInfo,
+    highlight_newer_than: int = 0,
+    installed_file_id: int = 0,
+) -> list[GBFile]:
+    """Interactive multi-select picker for downloadable files on a GameBanana mod."""
+    if not info.files:
+        _show_message(stdscr, info.name, "No downloadable files found on this mod page.", is_error=True)
+        return []
+
+    show_archived = all(f.archived for f in info.files)
+    selected_ids: set[int] = set()
+    cursor = 0
+    scroll = 0
+
+    while True:
+        visible = [f for f in info.files if show_archived or not f.archived]
+        if not visible:
+            visible = list(info.files)
+
+        if cursor >= len(visible):
+            cursor = max(0, len(visible) - 1)
+
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        _safe_addstr(
+            stdscr,
+            1,
+            2,
+            f"GameBanana: {info.name}  by {info.author}",
+            _pair(PAIR_HEADER, curses.A_BOLD),
+        )
+        _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+        _safe_addstr(
+            stdscr,
+            3,
+            2,
+            "Select file(s) to download (Space to multi-select, Enter to confirm):",
+            _pair(PAIR_DIM),
+        )
+
+        list_top = 5
+        list_height = max(2, height - list_top - 3)
+        if cursor < scroll:
+            scroll = cursor
+        elif cursor >= scroll + list_height:
+            scroll = cursor - list_height + 1
+
+        for idx in range(scroll, min(len(visible), scroll + list_height)):
+            y = list_top + (idx - scroll)
+            f = visible[idx]
+            is_cur = idx == cursor
+            checked = "[x]" if f.file_id in selected_ids else "[ ]"
+            tags: list[str] = []
+            if highlight_newer_than and not f.archived and f.date_added > highlight_newer_than:
+                tags.append("NEW")
+            if installed_file_id and f.file_id == installed_file_id:
+                tags.append("INSTALLED")
+            if f.archived:
+                tags.append("ARCHIVED")
+            tag_str = f" [{' '.join(tags)}]" if tags else ""
+            desc = f" — {f.description}" if f.description else ""
+            line = f"{checked} {f.filename}  ({_format_size(f.size_bytes)}, {_format_ts(f.date_added)}){tag_str}{desc}"
+
+            if is_cur:
+                _fill_line(stdscr, y, curses.A_REVERSE)
+                _safe_addstr(stdscr, y, 2, line, curses.A_REVERSE | curses.A_BOLD)
+            elif "NEW" in tags:
+                _safe_addstr(stdscr, y, 2, line, _pair(PAIR_ENABLED, curses.A_BOLD))
+            elif f.archived:
+                _safe_addstr(stdscr, y, 2, line, _pair(PAIR_DIM, curses.A_DIM))
+            else:
+                _safe_addstr(stdscr, y, 2, line)
+
+        arch_hint = "Hide archived" if show_archived else "Show archived"
+        _safe_addstr(
+            stdscr,
+            height - 2,
+            2,
+            f"Space: Toggle | Enter: Download ({len(selected_ids)} selected, or current) | h: {arch_hint} | Esc: Cancel",
+            _pair(PAIR_DIM, curses.A_DIM),
+        )
+        stdscr.refresh()
+
+        key = _read_key(stdscr)
+        if key == curses.KEY_RESIZE:
+            continue
+        if key == "ESC":
+            return []
+        if key in (curses.KEY_UP, "k"):
+            cursor = max(0, cursor - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            cursor = min(len(visible) - 1, cursor + 1)
+        elif key in ("h", "H"):
+            show_archived = not show_archived
+            cursor = 0
+            scroll = 0
+        elif key == " ":
+            fid = visible[cursor].file_id
+            if fid in selected_ids:
+                selected_ids.remove(fid)
+            else:
+                selected_ids.add(fid)
+        elif key == "ENTER":
+            if not selected_ids:
+                return [visible[cursor]]
+            return [f for f in visible if f.file_id in selected_ids]
+
+
+def _resolve_collision(
+    stdscr: curses.window,
+    author: str,
+    mod_name: str,
+) -> Literal["backup_replace", "rename", "cancel"]:
+    """Notify user of an existing folder collision and let them choose how to proceed."""
+    options = [
+        ("backup_replace", "Backup existing mod to .backups and replace"),
+        ("rename", "Enter a different folder name for the new download"),
+        ("cancel", "Skip / cancel this download"),
+    ]
+    cursor = 0
+
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        _safe_addstr(stdscr, 1, 2, "Mod Name Collision", _pair(PAIR_ALWAYS, curses.A_BOLD))
+        _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+        _safe_addstr(
+            stdscr,
+            4,
+            2,
+            f"A mod already exists at: {author}/{mod_name}",
+            _pair(PAIR_ERROR, curses.A_BOLD),
+        )
+        _safe_addstr(stdscr, 5, 2, "Choose how to handle this collision:")
+
+        for idx, (_, label) in enumerate(options):
+            y = 7 + idx
+            if idx == cursor:
+                _fill_line(stdscr, y, curses.A_REVERSE)
+                _safe_addstr(stdscr, y, 2, f"▸ {label}", curses.A_REVERSE | curses.A_BOLD)
+            else:
+                _safe_addstr(stdscr, y, 2, f"  {label}")
+
+        _safe_addstr(
+            stdscr,
+            height - 2,
+            2,
+            "↑/↓: Move | Enter: Confirm | Esc: Cancel",
+            _pair(PAIR_DIM, curses.A_DIM),
+        )
+        stdscr.refresh()
+        key = _read_key(stdscr)
+        if key == curses.KEY_RESIZE:
+            continue
+        if key == "ESC":
+            return "cancel"
+        if key in (curses.KEY_UP, "k"):
+            cursor = max(0, cursor - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            cursor = min(len(options) - 1, cursor + 1)
+        elif key == "ENTER":
+            return options[cursor][0]  # type: ignore[return-value]
+
+
+def _show_extractor_settings(
+    stdscr: curses.window,
+    state: AppState,
+    config_path: Path | None,
+) -> None:
+    """Display detected archive extractors and allow re-detection."""
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        _safe_addstr(
+            stdscr,
+            1,
+            2,
+            "Archive Extractors Configuration",
+            _pair(PAIR_HEADER, curses.A_BOLD),
+        )
+        _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+
+        y = 4
+        for fmt in ("7z", "rar", "zip"):
+            val = state.extractors.get(fmt) or "(not found — install 7zz or unar)"
+            attr = _pair(PAIR_ENABLED) if state.extractors.get(fmt) else _pair(PAIR_ERROR)
+            _safe_addstr(stdscr, y, 2, f".{fmt:<4} -> {val}", attr)
+            y += 1
+
+        _safe_addstr(
+            stdscr,
+            height - 2,
+            2,
+            "r: Re-detect extractors (7zz, unar, 7z, unrar, unzip) | Esc/q: Back",
+            _pair(PAIR_DIM, curses.A_DIM),
+        )
+        stdscr.refresh()
+        key = _read_key(stdscr)
+        if key in ("ESC", "q", "Q", "ENTER"):
+            return
+        if key in ("r", "R"):
+            state.extractors = detect_extractors()
+            state.extractors_checked = True
+            save_state(state, config_path)
+
+
 class MainTUI:
     """Main interactive TUI browser for managing mods."""
 
@@ -548,6 +828,7 @@ class MainTUI:
         self.scroll: int = 0
         self.status_msg: str = "Ready."
         self.status_is_warn: bool = False
+        self.available_updates: dict[str, UpdateCheckResult] = {}
 
     def _build_rows(self) -> list[DisplayRow]:
         needle = self.filter_text.casefold().strip()
@@ -710,15 +991,17 @@ class MainTUI:
                     assert row.mod_id is not None
                     mod = self.state.mods[row.mod_id]
                     badge = "[●]" if mod.enabled else "[ ]"
+                    upd = self.available_updates.get(mod.mod_id)
+                    upd_tag = " [↑ UPDATE]" if (upd and upd.has_update) else (" [GB]" if mod.source else "")
                     if self.view_mode == "character":
-                        meta = f"by {mod.author}"
+                        meta = f"by {mod.author}{upd_tag}"
                     else:
                         if mod.is_always_on:
-                            meta = "[Always On]"
+                            meta = f"[Always On]{upd_tag}"
                         elif mod.is_unassigned:
-                            meta = "[Unassigned]"
+                            meta = f"[Unassigned]{upd_tag}"
                         else:
-                            meta = f"[{mod.category}]"
+                            meta = f"[{mod.category}]{upd_tag}"
 
                     if selected:
                         line = f"  {badge} {mod.name}  {meta}"
@@ -732,7 +1015,9 @@ class MainTUI:
                         _safe_addstr(self.stdscr, y, 3, badge, badge_attr)
                         _safe_addstr(self.stdscr, y, 7, mod.name, curses.A_BOLD if mod.enabled else 0)
                         meta_x = 7 + len(mod.name) + 2
-                        if self.view_mode == "author" and mod.is_always_on:
+                        if upd and upd.has_update:
+                            meta_attr = _pair(PAIR_ALWAYS, curses.A_BOLD)
+                        elif self.view_mode == "author" and mod.is_always_on:
                             meta_attr = _pair(PAIR_ALWAYS)
                         elif self.view_mode == "author" and mod.is_unassigned:
                             meta_attr = _pair(PAIR_ERROR)
@@ -746,7 +1031,7 @@ class MainTUI:
         status_attr = _pair(PAIR_ERROR if self.status_is_warn else PAIR_ENABLED)
         _safe_addstr(self.stdscr, status_y, 1, self.status_msg, status_attr)
 
-        footer = "Space/Enter: Toggle | Tab: View | a: Assign | /: Filter | r: Rescan | s: Paths | ?: Help | q: Quit"
+        footer = "Space: Toggle | Tab: View | a: Assign | d: Download | u/U: Update | b: Backups | /: Filter | ?: Help | q: Quit"
         _safe_addstr(self.stdscr, height - 1, 1, footer, _pair(PAIR_DIM, curses.A_DIM))
         self.stdscr.refresh()
         return list_height
@@ -813,6 +1098,494 @@ class MainTUI:
         else:
             self._set_status("Rescan complete: no changes.")
 
+    def _download_and_install_gb_file(
+        self,
+        info: GBModInfo,
+        gb_file: GBFile,
+        author: str,
+        mod_name: str,
+        *,
+        replace_existing: bool = False,
+        preserve_assignment: bool = False,
+    ) -> tuple[ModEntry, Path | None] | None:
+        """Download a single GBFile and extract it into mods_store/<author>/<mod_name>."""
+        with tempfile.TemporaryDirectory(prefix="modman_dl_") as tmp_dl:
+            archive_path = Path(tmp_dl) / gb_file.filename
+            last_pct = [-1]
+
+            def _progress(read_bytes: int, total_bytes: int) -> None:
+                if total_bytes > 0:
+                    pct = int(read_bytes * 100 / total_bytes)
+                    if pct != last_pct[0] and (pct % 5 == 0 or pct == 100):
+                        last_pct[0] = pct
+                        _draw_busy(
+                            self.stdscr,
+                            f"Downloading {info.name}",
+                            f"{gb_file.filename} — {pct}% ({_format_size(read_bytes)} / {_format_size(total_bytes)})",
+                        )
+                else:
+                    _draw_busy(
+                        self.stdscr,
+                        f"Downloading {info.name}",
+                        f"{gb_file.filename} — {_format_size(read_bytes)}",
+                    )
+
+            _draw_busy(self.stdscr, f"Downloading {info.name}", f"Connecting for {gb_file.filename}...")
+            download_file(gb_file.download_url, archive_path, progress_cb=_progress)
+
+            _draw_busy(self.stdscr, f"Installing {info.name}", f"Extracting {gb_file.filename}...")
+            source = ModSource(
+                provider="gamebanana",
+                url=info.profile_url,
+                mod_id=info.mod_id,
+                file_id=gb_file.file_id,
+                file_name=gb_file.filename,
+                file_ts=gb_file.date_added,
+                mod_ts=max(info.date_updated, info.date_modified),
+                md5=gb_file.md5,
+            )
+            entry, backup_path, sync = install_mod_from_archive(
+                self.state,
+                archive_path,
+                author,
+                mod_name,
+                source=source,
+                replace_existing=replace_existing,
+                preserve_assignment=preserve_assignment,
+            )
+            if sync.warnings:
+                self._set_status("; ".join(sync.warnings), warn=True)
+            return entry, backup_path
+
+    def _handle_download(self) -> None:
+        raw_url = _prompt_text(
+            self.stdscr,
+            "Download from GameBanana",
+            "Paste a GameBanana mod URL (e.g. https://gamebanana.com/mods/123456):",
+            "URL:",
+        )
+        if not raw_url:
+            return
+
+        try:
+            gb_mod_id = parse_gamebanana_url(raw_url)
+            _draw_busy(
+                self.stdscr,
+                "GameBanana",
+                f"Fetching metadata for mod {gb_mod_id}...",
+            )
+            info = fetch_mod_info(gb_mod_id)
+        except GameBananaError as exc:
+            _show_message(self.stdscr, "GameBanana Error", str(exc), is_error=True)
+            self._set_status(str(exc), warn=True)
+            return
+
+        chosen_files = _pick_gb_files(self.stdscr, info)
+        if not chosen_files:
+            self._set_status("Download cancelled.")
+            return
+
+        author = sanitize_folder_name(info.author, "unknown_author")
+        base_mod = sanitize_folder_name(info.name, f"mod_{info.mod_id}")
+
+        installed_entries: list[ModEntry] = []
+        backup_count = 0
+
+        for gb_file in chosen_files:
+            if len(chosen_files) == 1:
+                mod_name = base_mod
+            else:
+                stem = sanitize_folder_name(Path(gb_file.filename).stem, str(gb_file.file_id))
+                mod_name = f"{base_mod}__{stem}"
+
+            replace_existing = False
+            while (self.state.store_path / author / mod_name).exists():
+                action = _resolve_collision(self.stdscr, author, mod_name)
+                if action == "cancel":
+                    mod_name = ""
+                    break
+                if action == "backup_replace":
+                    replace_existing = True
+                    break
+                new_name = _prompt_text(
+                    self.stdscr,
+                    "Rename Downloaded Mod",
+                    f"Enter a new folder name under {author}/:",
+                    "Folder Name:",
+                    initial=mod_name,
+                )
+                if not new_name:
+                    mod_name = ""
+                    break
+                mod_name = sanitize_folder_name(new_name, mod_name)
+
+            if not mod_name:
+                continue
+
+            try:
+                res = self._download_and_install_gb_file(
+                    info,
+                    gb_file,
+                    author,
+                    mod_name,
+                    replace_existing=replace_existing,
+                    preserve_assignment=False,
+                )
+            except (GameBananaError, ArchiveError, OSError) as exc:
+                _show_message(self.stdscr, "Download / Extract Failed", str(exc), is_error=True)
+                self._set_status(str(exc), warn=True)
+                continue
+
+            if res is not None:
+                entry, backup_path = res
+                installed_entries.append(entry)
+                if backup_path is not None:
+                    backup_count += 1
+                save_state(self.state, self.config_path)
+
+        for entry in installed_entries:
+            if entry.is_unassigned:
+                prompt_assign_mod(self.stdscr, self.state, entry)
+                save_state(self.state, self.config_path)
+
+        if installed_entries:
+            msg = f"Downloaded {len(installed_entries)} mod(s) by {author}"
+            if backup_count:
+                msg += f" ({backup_count} backed up to .backups)"
+            self._set_status(msg + ".")
+
+    def _apply_mod_update(self, mod: ModEntry, info: GBModInfo) -> bool:
+        assert mod.source is not None
+        chosen = _pick_gb_files(
+            self.stdscr,
+            info,
+            highlight_newer_than=mod.source.file_ts,
+            installed_file_id=mod.source.file_id,
+        )
+        if not chosen:
+            return False
+
+        # First chosen file updates the tracked mod in-place (backing up old version).
+        primary = chosen[0]
+        try:
+            res = self._download_and_install_gb_file(
+                info,
+                primary,
+                mod.author,
+                mod.name,
+                replace_existing=True,
+                preserve_assignment=True,
+            )
+        except (GameBananaError, ArchiveError, OSError) as exc:
+            _show_message(self.stdscr, "Update Failed", str(exc), is_error=True)
+            self._set_status(str(exc), warn=True)
+            return False
+
+        if res is None:
+            return False
+        self.available_updates.pop(mod.mod_id, None)
+        save_state(self.state, self.config_path)
+
+        # Any extra files selected alongside an update are installed as separate mods.
+        for extra in chosen[1:]:
+            stem = sanitize_folder_name(Path(extra.filename).stem, str(extra.file_id))
+            extra_name = f"{mod.name}__{stem}"
+            replace_extra = False
+            while (self.state.store_path / mod.author / extra_name).exists():
+                action = _resolve_collision(self.stdscr, mod.author, extra_name)
+                if action == "cancel":
+                    extra_name = ""
+                    break
+                if action == "backup_replace":
+                    replace_extra = True
+                    break
+                renamed = _prompt_text(
+                    self.stdscr,
+                    "Rename Additional File",
+                    f"Enter folder name under {mod.author}/:",
+                    "Folder Name:",
+                    initial=extra_name,
+                )
+                if not renamed:
+                    extra_name = ""
+                    break
+                extra_name = sanitize_folder_name(renamed, extra_name)
+            if not extra_name:
+                continue
+            try:
+                extra_res = self._download_and_install_gb_file(
+                    info,
+                    extra,
+                    mod.author,
+                    extra_name,
+                    replace_existing=replace_extra,
+                    preserve_assignment=False,
+                )
+                if extra_res is not None:
+                    extra_entry, _ = extra_res
+                    save_state(self.state, self.config_path)
+                    prompt_assign_mod(self.stdscr, self.state, extra_entry)
+                    save_state(self.state, self.config_path)
+            except (GameBananaError, ArchiveError, OSError) as exc:
+                _show_message(self.stdscr, "Extra File Failed", str(exc), is_error=True)
+
+        return True
+
+    def _handle_check_single_update(self, rows: list[DisplayRow]) -> None:
+        if not rows:
+            return
+        row = rows[self.cursor]
+        if row.kind != "mod" or not row.mod_id:
+            self._set_status("Select a mod first to check for updates.", warn=True)
+            return
+        mod = self.state.mods[row.mod_id]
+        if mod.source is None:
+            self._set_status(f"{mod.mod_id} was not downloaded from GameBanana.", warn=True)
+            return
+
+        _draw_busy(self.stdscr, "Checking for Updates", f"Querying GameBanana for {mod.mod_id}...")
+        res = check_mod_update(mod)
+        if res.error or res.info is None:
+            _show_message(self.stdscr, "Update Check Failed", res.error or res.reason, is_error=True)
+            self._set_status(res.error or res.reason, warn=True)
+            return
+
+        self.available_updates[mod.mod_id] = res
+        if res.has_update:
+            if _prompt_yes_no(
+                self.stdscr,
+                f"Update Available: {mod.mod_id}",
+                f"{res.reason}. Choose file(s) to update now? (Old version will be moved to .backups)",
+            ):
+                if self._apply_mod_update(mod, res.info):
+                    self._set_status(f"Updated {mod.mod_id} (old version backed up).")
+        else:
+            if _prompt_yes_no(
+                self.stdscr,
+                f"Up to Date: {mod.mod_id}",
+                "No newer files detected. Open file list anyway to re-download or switch variant?",
+            ):
+                if self._apply_mod_update(mod, res.info):
+                    self._set_status(f"Updated {mod.mod_id} (old version backed up).")
+            else:
+                self._set_status(f"{mod.mod_id} is up to date.")
+
+    def _handle_check_all_updates(self) -> None:
+        tracked = [
+            m
+            for m in sorted(self.state.mods.values(), key=lambda x: x.mod_id.casefold())
+            if m.source is not None
+        ]
+        if not tracked:
+            self._set_status("No GameBanana-tracked mods to check.", warn=True)
+            return
+
+        results: list[tuple[ModEntry, UpdateCheckResult]] = []
+        for idx, mod in enumerate(tracked, start=1):
+            _draw_busy(
+                self.stdscr,
+                "Checking All GameBanana Mods",
+                f"({idx}/{len(tracked)}) Checking {mod.mod_id}...",
+            )
+            res = check_mod_update(mod)
+            self.available_updates[mod.mod_id] = res
+            results.append((mod, res))
+
+        updatable = [(m, r) for m, r in results if r.has_update and r.info is not None]
+        errors = [(m, r) for m, r in results if r.error]
+
+        if not updatable:
+            msg = f"Checked {len(tracked)} tracked mod(s): all up to date"
+            if errors:
+                msg += f" ({len(errors)} failed)"
+            self._set_status(msg + ".", warn=bool(errors))
+            return
+
+        cursor = 0
+        while updatable:
+            if cursor >= len(updatable):
+                cursor = len(updatable) - 1
+            stdscr = self.stdscr
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+            _safe_addstr(
+                stdscr,
+                1,
+                2,
+                f"Updates Available ({len(updatable)}/{len(tracked)} checked)",
+                _pair(PAIR_HEADER, curses.A_BOLD),
+            )
+            _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+
+            list_top = 4
+            list_height = max(2, height - 7)
+            scroll = max(0, cursor - list_height + 1) if cursor >= list_height else 0
+            for idx in range(scroll, min(len(updatable), scroll + list_height)):
+                y = list_top + (idx - scroll)
+                mod, res = updatable[idx]
+                line = f"{mod.mod_id} — {res.reason}"
+                if idx == cursor:
+                    _fill_line(stdscr, y, curses.A_REVERSE)
+                    _safe_addstr(stdscr, y, 2, f"▸ {line}", curses.A_REVERSE | curses.A_BOLD)
+                else:
+                    _safe_addstr(stdscr, y, 2, f"  {line}", _pair(PAIR_ALWAYS))
+
+            _safe_addstr(
+                stdscr,
+                height - 2,
+                2,
+                "↑/↓: Move | Enter: Update selected | Esc/q: Close",
+                _pair(PAIR_DIM, curses.A_DIM),
+            )
+            stdscr.refresh()
+
+            key = _read_key(stdscr)
+            if key == curses.KEY_RESIZE:
+                continue
+            if key in ("ESC", "q", "Q"):
+                break
+            if key in (curses.KEY_UP, "k"):
+                cursor = max(0, cursor - 1)
+            elif key in (curses.KEY_DOWN, "j"):
+                cursor = min(len(updatable) - 1, cursor + 1)
+            elif key == "ENTER":
+                mod, res = updatable[cursor]
+                assert res.info is not None
+                if self._apply_mod_update(mod, res.info):
+                    updatable.pop(cursor)
+                    self._set_status(f"Updated {mod.mod_id} (old version backed up).")
+
+        if not updatable:
+            self._set_status("All selected updates applied.")
+
+    def _handle_backups(self) -> None:
+        cursor = 0
+        scroll = 0
+        while True:
+            backups = list_backups(self.state)
+            total_size = sum(b.size_bytes for b in backups)
+            if cursor >= len(backups):
+                cursor = max(0, len(backups) - 1)
+
+            stdscr = self.stdscr
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+            _safe_addstr(
+                stdscr,
+                1,
+                2,
+                f"Mod Backups (.backups) — {len(backups)} item(s), {_format_size(total_size)}",
+                _pair(PAIR_HEADER, curses.A_BOLD),
+            )
+            _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+
+            list_top = 4
+            list_height = max(2, height - 7)
+            if not backups:
+                _safe_addstr(stdscr, list_top, 2, "No backups stored.", _pair(PAIR_DIM, curses.A_DIM))
+            else:
+                if cursor < scroll:
+                    scroll = cursor
+                elif cursor >= scroll + list_height:
+                    scroll = cursor - list_height + 1
+                for idx in range(scroll, min(len(backups), scroll + list_height)):
+                    y = list_top + (idx - scroll)
+                    b = backups[idx]
+                    line = f"{b.author}/{b.name}  ({_format_size(b.size_bytes)}, {_format_ts(b.mtime)})"
+                    if idx == cursor:
+                        _fill_line(stdscr, y, curses.A_REVERSE)
+                        _safe_addstr(stdscr, y, 2, f"▸ {line}", curses.A_REVERSE | curses.A_BOLD)
+                    else:
+                        _safe_addstr(stdscr, y, 2, f"  {line}")
+
+            _safe_addstr(
+                stdscr,
+                height - 2,
+                2,
+                "d: Delete selected backup | C: Clean ALL backups | Esc/q: Back",
+                _pair(PAIR_DIM, curses.A_DIM),
+            )
+            stdscr.refresh()
+
+            key = _read_key(stdscr)
+            if key == curses.KEY_RESIZE:
+                continue
+            if key in ("ESC", "q", "Q"):
+                return
+            if not backups:
+                continue
+            if key in (curses.KEY_UP, "k"):
+                cursor = max(0, cursor - 1)
+            elif key in (curses.KEY_DOWN, "j"):
+                cursor = min(len(backups) - 1, cursor + 1)
+            elif key in ("d", "D", curses.KEY_DC):
+                target = backups[cursor]
+                if _prompt_yes_no(
+                    stdscr,
+                    "Delete Backup",
+                    f"Permanently delete {target.author}/{target.name} ({_format_size(target.size_bytes)})?",
+                ):
+                    removed, freed = clean_backups(self.state, [target.path])
+                    self._set_status(f"Deleted {removed} backup ({_format_size(freed)} freed).")
+            elif key == "C":
+                if _prompt_yes_no(
+                    stdscr,
+                    "Clean All Backups",
+                    f"Permanently delete all {len(backups)} backup(s) ({_format_size(total_size)})?",
+                ):
+                    removed, freed = clean_backups(self.state)
+                    self._set_status(f"Cleaned {removed} backup(s), freed {_format_size(freed)}.")
+
+    def _handle_settings(self) -> None:
+        options = [
+            "Edit Mods Store & Loader Mods folder paths",
+            "View / Re-detect archive extractors (7zz, unar, ...)",
+            "Back",
+        ]
+        cursor = 0
+        while True:
+            stdscr = self.stdscr
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+            _safe_addstr(stdscr, 1, 2, "Settings", _pair(PAIR_HEADER, curses.A_BOLD))
+            _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+            for idx, label in enumerate(options):
+                y = 4 + idx
+                if idx == cursor:
+                    _fill_line(stdscr, y, curses.A_REVERSE)
+                    _safe_addstr(stdscr, y, 2, f"▸ {label}", curses.A_REVERSE | curses.A_BOLD)
+                else:
+                    _safe_addstr(stdscr, y, 2, f"  {label}")
+            _safe_addstr(
+                stdscr,
+                height - 2,
+                2,
+                "↑/↓: Move | Enter: Select | Esc/q: Back",
+                _pair(PAIR_DIM, curses.A_DIM),
+            )
+            stdscr.refresh()
+            key = _read_key(stdscr)
+            if key == curses.KEY_RESIZE:
+                continue
+            if key in ("ESC", "q", "Q"):
+                return
+            if key in (curses.KEY_UP, "k"):
+                cursor = max(0, cursor - 1)
+            elif key in (curses.KEY_DOWN, "j"):
+                cursor = min(len(options) - 1, cursor + 1)
+            elif key == "ENTER":
+                if cursor == 0:
+                    if run_path_setup(stdscr, self.state, allow_cancel=True):
+                        discover_and_merge(self.state)
+                        sync_symlinks(self.state)
+                        save_state(self.state, self.config_path)
+                        self._set_status("Updated folder paths and synced.")
+                    return
+                if cursor == 1:
+                    _show_extractor_settings(stdscr, self.state, self.config_path)
+                else:
+                    return
+
     def run(self) -> None:
         # Initial cursor on first mod row if available
         initial_rows = self._build_rows()
@@ -863,6 +1636,14 @@ class MainTUI:
                         save_state(self.state, self.config_path)
                         cat = "Always On" if mod.is_always_on else mod.category
                         self._set_status(f"Assigned {mod.mod_id} -> {cat}.")
+            elif key in ("d", "D"):
+                self._handle_download()
+            elif key == "u":
+                self._handle_check_single_update(rows)
+            elif key == "U":
+                self._handle_check_all_updates()
+            elif key in ("b", "B"):
+                self._handle_backups()
             elif key == "/":
                 new_filter = _prompt_text(
                     self.stdscr,
@@ -894,11 +1675,7 @@ class MainTUI:
                     save_state(self.state, self.config_path)
                     self._set_status("Assignment wizard finished.")
             elif key in ("s", "S"):
-                if run_path_setup(self.stdscr, self.state, allow_cancel=True):
-                    discover_and_merge(self.state)
-                    sync_symlinks(self.state)
-                    save_state(self.state, self.config_path)
-                    self._set_status("Updated folder paths and synced.")
+                self._handle_settings()
             elif key in ("?", "h", "H"):
                 _show_help(self.stdscr)
 
@@ -922,6 +1699,7 @@ def launch_tui(state: AppState, config_path: Path | None, force_setup: bool = Fa
                 return
             save_state(state, config_path)
 
+        ensure_extractors(state)
         added, removed = discover_and_merge(state)
         pending = unassigned_mods(state)
         if pending and (not state.init_completed or added):

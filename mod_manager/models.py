@@ -30,6 +30,45 @@ def symlink_name_for_mod(author: str, name: str) -> str:
 
 
 @dataclass
+class ModSource:
+    """Remote origin metadata for mods downloaded from a supported site."""
+
+    provider: str
+    url: str
+    mod_id: int
+    file_id: int
+    file_name: str
+    file_ts: int
+    mod_ts: int
+    md5: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "url": self.url,
+            "mod_id": self.mod_id,
+            "file_id": self.file_id,
+            "file_name": self.file_name,
+            "file_ts": self.file_ts,
+            "mod_ts": self.mod_ts,
+            "md5": self.md5,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ModSource:
+        return cls(
+            provider=str(data.get("provider", "gamebanana")),
+            url=str(data["url"]),
+            mod_id=int(data["mod_id"]),
+            file_id=int(data["file_id"]),
+            file_name=str(data.get("file_name", "")),
+            file_ts=int(data.get("file_ts", 0)),
+            mod_ts=int(data.get("mod_ts", 0)),
+            md5=str(data.get("md5", "")),
+        )
+
+
+@dataclass
 class ModEntry:
     """Represents a single mod stored under mods_store/<author>/<name>."""
 
@@ -37,6 +76,7 @@ class ModEntry:
     name: str
     category: str | None = None  # None = unassigned, ALWAYS_ON, or character name
     enabled: bool = False
+    source: ModSource | None = None
 
     @property
     def mod_id(self) -> str:
@@ -55,20 +95,25 @@ class ModEntry:
         return self.category is None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "author": self.author,
             "name": self.name,
             "category": self.category,
             "enabled": self.enabled,
         }
+        if self.source is not None:
+            data["source"] = self.source.to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModEntry:
+        raw_source = data.get("source")
         return cls(
             author=str(data["author"]),
             name=str(data["name"]),
             category=data.get("category"),
             enabled=bool(data.get("enabled", False)),
+            source=ModSource.from_dict(raw_source) if isinstance(raw_source, dict) else None,
         )
 
 
@@ -81,6 +126,8 @@ class AppState:
     init_completed: bool = False
     characters: list[str] = field(default_factory=list)
     mods: dict[str, ModEntry] = field(default_factory=dict)
+    extractors: dict[str, str] = field(default_factory=dict)
+    extractors_checked: bool = False
     version: int = CONFIG_VERSION
 
     @property
@@ -126,6 +173,8 @@ class AppState:
             "mods_store": self.mods_store,
             "mods_dir": self.mods_dir,
             "init_completed": self.init_completed,
+            "extractors_checked": self.extractors_checked,
+            "extractors": dict(sorted(self.extractors.items())),
             "characters": self.known_characters(),
             "mods": {
                 mod_id: mod.to_dict()
@@ -139,11 +188,19 @@ class AppState:
         mods: dict[str, ModEntry] = {}
         for mod_id, mod_data in raw_mods.items():
             mods[mod_id] = ModEntry.from_dict(mod_data)
+        raw_extractors = data.get("extractors", {})
+        extractors = (
+            {str(k): str(v) for k, v in raw_extractors.items() if v}
+            if isinstance(raw_extractors, dict)
+            else {}
+        )
         return cls(
             version=int(data.get("version", CONFIG_VERSION)),
             mods_store=str(data.get("mods_store", "")),
             mods_dir=str(data.get("mods_dir", "")),
             init_completed=bool(data.get("init_completed", False)),
+            extractors_checked=bool(data.get("extractors_checked", False)),
+            extractors=extractors,
             characters=[str(c) for c in data.get("characters", []) if str(c).strip()],
             mods=mods,
         )
