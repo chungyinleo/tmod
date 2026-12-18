@@ -2,6 +2,8 @@
 
 A zero-dependency Python (`curses`) terminal user interface for managing folder-based game mods (such as 3DMigoto / XXMI) on Linux using symlinks.
 
+This is entirely vibe-coded, and not tested extensively myself yet. Backup mods folder before using it.
+
 ## Features
 
 - **Folder Setup**: Prompts on first run for your **Mods Store** directory (`<store>/<author>/<mod>/`) and your mod loader's **Mods** directory, with `Tab` directory completion.
