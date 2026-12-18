@@ -42,6 +42,10 @@ class GameBananaError(RuntimeError):
     """Raised on invalid GameBanana URLs, network failures, or API errors."""
 
 
+class GameBananaUnavailableError(GameBananaError):
+    """Raised when a GameBanana mod or file is no longer available on the server."""
+
+
 @dataclass
 class GBFile:
     """Single downloadable file attached to a GameBanana mod."""
@@ -126,6 +130,10 @@ def _fetch_json(url: str, timeout: float = 15.0) -> dict:
             if resp.headers.get("Content-Encoding", "").lower() == "gzip":
                 raw = gzip.decompress(raw)
     except urllib.error.HTTPError as exc:
+        if exc.code in (404, 410):
+            raise GameBananaUnavailableError(
+                f"GameBanana HTTP {exc.code}: {exc.reason}"
+            ) from exc
         raise GameBananaError(f"GameBanana HTTP {exc.code}: {exc.reason}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise GameBananaError(f"Network error contacting GameBanana: {exc}") from exc
@@ -142,9 +150,11 @@ def _fetch_json(url: str, timeout: float = 15.0) -> dict:
 def parse_mod_profile_payload(data: dict, mod_id: int) -> GBModInfo:
     """Convert raw ProfilePage JSON payload into GBModInfo."""
     if data.get("_bIsTrashed"):
-        raise GameBananaError(f"GameBanana mod {mod_id} has been trashed.")
+        raise GameBananaUnavailableError(f"GameBanana mod {mod_id} has been trashed.")
     if data.get("_bIsPrivate") or data.get("_bIsWithheld"):
-        raise GameBananaError(f"GameBanana mod {mod_id} is private or withheld.")
+        raise GameBananaUnavailableError(
+            f"GameBanana mod {mod_id} is private or withheld."
+        )
 
     name = str(data.get("_sName") or f"mod_{mod_id}").strip()
     submitter = data.get("_aSubmitter") or {}
@@ -215,6 +225,10 @@ def download_file(
                     if progress_cb is not None:
                         progress_cb(downloaded, total)
     except urllib.error.HTTPError as exc:
+        if exc.code in (404, 410):
+            raise GameBananaUnavailableError(
+                f"Download HTTP {exc.code}: {exc.reason}"
+            ) from exc
         raise GameBananaError(f"Download HTTP {exc.code}: {exc.reason}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise GameBananaError(f"Download failed: {exc}") from exc

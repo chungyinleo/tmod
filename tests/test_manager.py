@@ -156,9 +156,9 @@ class ModManagerTests(unittest.TestCase):
         assign_mod(self.state, "author2/raiden_kimono", "Raiden")
         toggle_mod(self.state, "author1/raiden_summer")
 
-        cfg = self.root / "config.json"
+        cfg = self.root / "mods_data.json"
         save_state(self.state, cfg)
-        reloaded = load_state(cfg)
+        reloaded = load_state(cfg, mods_store=str(self.store))
         assert reloaded is not None
 
         self.assertEqual(reloaded.mods_store, str(self.store))
@@ -169,6 +169,13 @@ class ModManagerTests(unittest.TestCase):
         self.assertTrue(reloaded.mods["author1/raiden_summer"].enabled)
         self.assertFalse(reloaded.mods["author2/raiden_kimono"].enabled)
         self.assertEqual(reloaded.mods["author1/raiden_summer"].category, "Raiden")
+
+        # Standalone mode with include_store=True also persists mods_store
+        standalone = self.root / "standalone.json"
+        save_state(self.state, standalone, include_store=True)
+        reloaded_standalone = load_state(standalone)
+        assert reloaded_standalone is not None
+        self.assertEqual(reloaded_standalone.mods_store, str(self.store))
 
     def test_tui_row_building_and_dir_completion(self) -> None:
         discover_and_merge(self.state)

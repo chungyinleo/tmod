@@ -31,7 +31,16 @@ from mod_manager.manager import (
     scan_store,
     toggle_mod,
 )
-from mod_manager.models import AppState, ModEntry, ModSource, load_state, save_state
+from mod_manager.models import (
+    AppState,
+    CommonConfig,
+    ModEntry,
+    ModSource,
+    load_common_config,
+    load_state,
+    save_common_config,
+    save_state,
+)
 from mod_manager.tui import _prompt_multi_urls, prompt_pick_author
 
 
@@ -43,6 +52,7 @@ class GameBananaAndArchiveTests(unittest.TestCase):
         self.mods_dir = self.root / "Mods"
         self.store.mkdir()
         self.mods_dir.mkdir()
+        self.common = CommonConfig()
         self.state = AppState(mods_store=str(self.store), mods_dir=str(self.mods_dir))
 
     def tearDown(self) -> None:
@@ -133,16 +143,15 @@ class GameBananaAndArchiveTests(unittest.TestCase):
         self.assertFalse(up_to_date.has_update)
 
     def test_extractor_detection_and_config_roundtrip(self) -> None:
-        extractors = ensure_extractors(self.state)
-        self.assertTrue(self.state.extractors_checked)
+        extractors = ensure_extractors(self.common)
+        self.assertTrue(self.common.extractors_checked)
         self.assertIn("zip", extractors)
         # Verify 7zz / unar detection when present in environment
         detected = detect_extractors()
         self.assertEqual(extractors, detected)
 
-        cfg = self.root / "config.json"
-        save_state(self.state, cfg)
-        reloaded = load_state(cfg)
+        save_common_config(self.common, self.root)
+        reloaded = load_common_config(self.root)
         assert reloaded is not None
         self.assertTrue(reloaded.extractors_checked)
         self.assertEqual(reloaded.extractors, extractors)
@@ -181,7 +190,7 @@ class GameBananaAndArchiveTests(unittest.TestCase):
             extract_archive_to_dir(z_evil, self.store / "AuthorA" / "EvilMod", {"zip": "builtin"})
 
     def test_7zz_extraction_if_available(self) -> None:
-        extractors = ensure_extractors(self.state)
+        extractors = ensure_extractors(self.common)
         cmd_7z = extractors.get("7z")
         if not cmd_7z:
             self.skipTest("No 7z extractor installed")
@@ -203,7 +212,7 @@ class GameBananaAndArchiveTests(unittest.TestCase):
         self.assertTrue((dest / "mod.ini").is_file())
 
     def test_install_update_backup_and_clean(self) -> None:
-        ensure_extractors(self.state)
+        ensure_extractors(self.common)
         z_v1 = self.root / "v1.zip"
         with zipfile.ZipFile(z_v1, "w") as zf:
             zf.writestr("mod.ini", "version=1\n")
@@ -409,12 +418,11 @@ class GameBananaAndArchiveTests(unittest.TestCase):
         # Source folder in drop remains untouched
         self.assertTrue((sub_mod / "HutaoMod" / "mod.ini").is_file())
 
-        # Remembered import path & author persist in config JSON
-        self.state.last_import_path = str(drop)
-        self.state.last_import_author = "PatreonCreator"
-        cfg = self.root / "config.json"
-        save_state(self.state, cfg)
-        reloaded = load_state(cfg)
+        # Remembered import path & author persist in common.json
+        self.common.last_import_path = str(drop)
+        self.common.last_import_author = "PatreonCreator"
+        save_common_config(self.common, self.root)
+        reloaded = load_common_config(self.root)
         assert reloaded is not None
         self.assertEqual(reloaded.last_import_path, str(drop))
         self.assertEqual(reloaded.last_import_author, "PatreonCreator")
@@ -428,7 +436,7 @@ class GameBananaAndArchiveTests(unittest.TestCase):
                 self.state, dup_zip, "PatreonCreator", archive_stem(dup_zip), source=None
             )
 
-        # prompt_pick_author places cursor on last_import_author
+        # prompt_pick_author places cursor on default_author
         (self.store / "AlphaAuthor").mkdir()
 
         class _EnterWin:
@@ -448,7 +456,12 @@ class GameBananaAndArchiveTests(unittest.TestCase):
                 return "\n"
 
         with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
-            chosen_author = prompt_pick_author(_EnterWin(), self.state, "next_mod.zip")  # type: ignore[arg-type]
+            chosen_author = prompt_pick_author(
+                _EnterWin(),  # type: ignore[arg-type]
+                self.state,
+                "next_mod.zip",
+                default_author=self.common.last_import_author,
+            )
         self.assertEqual(chosen_author, "PatreonCreator")
 
 

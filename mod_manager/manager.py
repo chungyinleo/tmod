@@ -18,7 +18,7 @@ from .archive import (
     is_supported_archive,
     stage_folder_to_dir,
 )
-from .models import ALWAYS_ON, AppState, ModEntry, ModSource, make_mod_id
+from .models import ALWAYS_ON, AppState, CommonConfig, ModEntry, ModSource, make_mod_id
 
 BACKUP_DIR_NAME = ".backups"
 
@@ -273,12 +273,21 @@ class BackupEntry:
     mtime: float
 
 
-def ensure_extractors(state: AppState) -> dict[str, str]:
+def ensure_extractors(common: CommonConfig) -> dict[str, str]:
     """Detect and cache archive extractors on first launch (or if unset)."""
-    if not state.extractors_checked or not state.extractors:
-        state.extractors = detect_extractors()
-        state.extractors_checked = True
-    return state.extractors
+    if not common.extractors_checked or not common.extractors:
+        common.extractors = detect_extractors()
+        common.extractors_checked = True
+    return common.extractors
+
+
+def find_missing_mods(state: AppState) -> list[ModEntry]:
+    """Return sorted ModEntry items in state.mods whose folders do not exist in mods_store."""
+    store = state.store_path
+    return sorted(
+        (m for m in state.mods.values() if not (store / m.author / m.name).is_dir()),
+        key=lambda m: m.mod_id.casefold(),
+    )
 
 
 def backup_root(state: AppState) -> Path:
@@ -443,6 +452,7 @@ def install_mod_from_archive(
     mod_name: str,
     source: ModSource | None = None,
     *,
+    extractors: dict[str, str] | None = None,
     replace_existing: bool = False,
     preserve_assignment: bool = False,
 ) -> tuple[ModEntry, Path | None, SyncResult]:
@@ -451,10 +461,10 @@ def install_mod_from_archive(
     Extracts into staging before moving any existing mod to .backups, so a failed
     extraction never alters existing store contents. Returns (entry, backup_path, sync_result).
     """
-    extractors = ensure_extractors(state)
+    resolved_extractors = extractors if extractors is not None else detect_extractors()
     with tempfile.TemporaryDirectory(prefix="modman_install_") as tmp:
         staged_mod = Path(tmp) / mod_name
-        extract_archive_to_dir(archive_path, staged_mod, extractors)
+        extract_archive_to_dir(archive_path, staged_mod, resolved_extractors)
         return install_staged_mod(
             state,
             staged_mod,

@@ -26,6 +26,7 @@ from .gamebanana import (
     GBFile,
     GBModInfo,
     GameBananaError,
+    GameBananaUnavailableError,
     UpdateCheckResult,
     check_mod_update,
     download_file,
@@ -43,6 +44,7 @@ from .manager import (
     ensure_extractors,
     find_author_merge_conflicts,
     find_character_collision,
+    find_missing_mods,
     guess_character_for_mod,
     install_mod_from_archive,
     install_mod_from_folder,
@@ -55,7 +57,26 @@ from .manager import (
     toggle_mod,
     unassigned_mods,
 )
-from .models import ALWAYS_ON, AppState, ModEntry, ModSource, make_mod_id, save_state
+from .models import (
+    ALWAYS_ON,
+    AppState,
+    CommonConfig,
+    ModEntry,
+    ModSource,
+    backup_game_json,
+    common_config_path,
+    default_config_dir,
+    game_data_path,
+    is_legacy_config_file,
+    is_valid_game_json,
+    load_common_config,
+    load_state,
+    make_mod_id,
+    migrate_legacy_config,
+    save_common_config,
+    save_state,
+    validate_game_name,
+)
 
 ViewMode = Literal["character", "author"]
 
@@ -276,22 +297,24 @@ def _prompt_yes_no(stdscr: curses.window, title: str, message: str) -> bool:
             return False
 
 
-def run_path_setup(stdscr: curses.window, state: AppState, allow_cancel: bool = False) -> bool:
-    """Prompt the user for mods_store and mods_dir paths. Returns True if saved."""
-    store_input = state.mods_store
+def run_store_path_setup(
+    stdscr: curses.window,
+    initial_store: str = "",
+    allow_cancel: bool = False,
+) -> str | None:
+    """Prompt the user for mods_store path. Returns resolved path string or None."""
+    store_input = initial_store
     while True:
         val = _prompt_text(
             stdscr,
-            "Mod Manager — Folder Setup (1/2)",
+            "Mod Manager — Mods Store Folder",
             "Enter the folder where mods are stored (organized as <store>/<author>/<mod>).",
             "Mods Store Folder:",
             initial=store_input,
             allow_tab_dir_complete=True,
         )
         if val is None:
-            if allow_cancel:
-                return False
-            return False
+            return None
         store_path = Path(val).expanduser()
         if not store_path.is_dir():
             if _prompt_yes_no(
@@ -301,22 +324,28 @@ def run_path_setup(stdscr: curses.window, state: AppState, allow_cancel: bool = 
             ):
                 store_input = val
                 continue
-            return False
-        store_input = str(store_path.resolve())
-        break
+            return None
+        return str(store_path.resolve())
 
-    mods_input = state.mods_dir
+
+def run_loader_path_setup(
+    stdscr: curses.window,
+    initial_mods_dir: str = "",
+    allow_cancel: bool = False,
+) -> str | None:
+    """Prompt the user for the loader's Mods folder path. Returns resolved path string or None."""
+    mods_input = initial_mods_dir
     while True:
         val = _prompt_text(
             stdscr,
-            "Mod Manager — Folder Setup (2/2)",
+            "Mod Manager — Loader Mods Folder",
             "Enter the mod loader's Mods folder where active mods should be symlinked.",
             "Loader Mods Folder:",
             initial=mods_input,
             allow_tab_dir_complete=True,
         )
         if val is None:
-            return False
+            return None
         mods_path = Path(val).expanduser()
         if not mods_path.exists():
             if _prompt_yes_no(
@@ -340,8 +369,17 @@ def run_path_setup(stdscr: curses.window, state: AppState, allow_cancel: bool = 
         elif not mods_path.is_dir():
             mods_input = val
             continue
-        mods_input = str(mods_path.resolve())
-        break
+        return str(mods_path.resolve())
+
+
+def run_path_setup(stdscr: curses.window, state: AppState, allow_cancel: bool = False) -> bool:
+    """Prompt the user for mods_store and mods_dir paths. Returns True if saved."""
+    store_input = run_store_path_setup(stdscr, state.mods_store, allow_cancel=allow_cancel)
+    if store_input is None:
+        return False
+    mods_input = run_loader_path_setup(stdscr, state.mods_dir, allow_cancel=allow_cancel)
+    if mods_input is None:
+        return False
 
     state.mods_store = store_input
     state.mods_dir = mods_input
@@ -575,6 +613,7 @@ def _show_help(stdscr: curses.window) -> None:
             ("b", "View and clean mod backups in .backups"),
         ]),
         ("Library & Config", [
+            ("m", "Switch game or add a new game config"),
             ("r", "Rescan store folder for new or removed mods"),
             ("w", "Run assignment wizard for any unassigned mods"),
             ("s", "Settings (folder paths & archive extractors)"),
@@ -821,8 +860,9 @@ def _resolve_collision(
 
 def _show_extractor_settings(
     stdscr: curses.window,
-    state: AppState,
-    config_path: Path | None,
+    common: CommonConfig,
+    config_dir: Path | None,
+    persist: bool = True,
 ) -> None:
     """Display detected archive extractors and allow re-detection."""
     while True:
@@ -839,8 +879,8 @@ def _show_extractor_settings(
 
         y = 4
         for fmt in ("7z", "rar", "zip"):
-            val = state.extractors.get(fmt) or "(not found — install 7zz or unar)"
-            attr = _pair(PAIR_ENABLED) if state.extractors.get(fmt) else _pair(PAIR_ERROR)
+            val = common.extractors.get(fmt) or "(not found — install 7zz or unar)"
+            attr = _pair(PAIR_ENABLED) if common.extractors.get(fmt) else _pair(PAIR_ERROR)
             _safe_addstr(stdscr, y, 2, f".{fmt:<4} -> {val}", attr)
             y += 1
 
@@ -856,9 +896,10 @@ def _show_extractor_settings(
         if key in ("ESC", "q", "Q", "ENTER"):
             return
         if key in ("r", "R"):
-            state.extractors = detect_extractors()
-            state.extractors_checked = True
-            save_state(state, config_path)
+            common.extractors = detect_extractors()
+            common.extractors_checked = True
+            if persist:
+                save_common_config(common, config_dir)
 
 
 def _prompt_multi_urls(stdscr: curses.window) -> list[str]:
@@ -1149,13 +1190,14 @@ def prompt_pick_author(
     state: AppState,
     item_label: str,
     progress_label: str = "",
+    default_author: str = "",
 ) -> str | None:
     """Interactive picker to choose an existing author or type a new one (no auto-match)."""
     filter_text = ""
     initial_authors = known_authors(state)
     cursor = 0
-    if state.last_import_author and state.last_import_author in initial_authors:
-        cursor = 1 + initial_authors.index(state.last_import_author)
+    if default_author and default_author in initial_authors:
+        cursor = 1 + initial_authors.index(default_author)
 
     while True:
         authors = known_authors(state)
@@ -1314,10 +1356,19 @@ class MainTUI:
         stdscr: curses.window,
         state: AppState,
         config_path: Path | None,
+        *,
+        common: CommonConfig | None = None,
+        game_name: str = "",
+        config_dir: Path | None = None,
+        multi_game_enabled: bool = True,
     ) -> None:
         self.stdscr = stdscr
         self.state = state
         self.config_path = config_path
+        self.common = common or CommonConfig()
+        self.game_name = game_name
+        self.config_dir = config_dir
+        self.multi_game_enabled = multi_game_enabled
         self.view_mode: ViewMode = "character"
         self.filter_text: str = ""
         self.collapsed_groups: set[str] = set()
@@ -1326,6 +1377,13 @@ class MainTUI:
         self.status_msg: str = "Ready."
         self.status_is_warn: bool = False
         self.available_updates: dict[str, UpdateCheckResult] = {}
+
+    def _save_common(self) -> None:
+        if self.multi_game_enabled:
+            save_common_config(self.common, self.config_dir)
+
+    def _save_game(self) -> None:
+        save_state(self.state, self.config_path, include_store=not self.multi_game_enabled)
 
     def _build_rows(self) -> list[DisplayRow]:
         needle = self.filter_text.casefold().strip()
@@ -1427,7 +1485,8 @@ class MainTUI:
         num_chars = len(self.state.known_characters())
         view_label = "By Character" if self.view_mode == "character" else "By Author"
 
-        title = f"Mod Manager  [{view_label}]"
+        game_tag = f"[{self.game_name}] " if self.game_name else ""
+        title = f"Mod Manager {game_tag}[{view_label}]"
         stats = f"{active_mods}/{total_mods} active | {num_chars} chars"
         _safe_addstr(self.stdscr, 0, 1, title, _pair(PAIR_HEADER, curses.A_BOLD))
         if width > len(title) + len(stats) + 4:
@@ -1528,7 +1587,7 @@ class MainTUI:
         status_attr = _pair(PAIR_ERROR if self.status_is_warn else PAIR_ENABLED)
         _safe_addstr(self.stdscr, status_y, 1, self.status_msg, status_attr)
 
-        footer = "Space: Toggle | Tab: View | a: Assign | e: Rename | d: Download | i: Import | u/U: Update | ?: Help | q: Quit"
+        footer = "Space: Toggle | Tab: View | a: Assign | m: Game | d: Download | i: Import | u/U: Update | ?: Help | q: Quit"
         _safe_addstr(self.stdscr, height - 1, 1, footer, _pair(PAIR_DIM, curses.A_DIM))
         self.stdscr.refresh()
         return list_height
@@ -1644,12 +1703,15 @@ class MainTUI:
                 mod_ts=max(info.date_updated, info.date_modified),
                 md5=gb_file.md5,
             )
+            extractors = ensure_extractors(self.common)
+            self._save_common()
             entry, backup_path, sync = install_mod_from_archive(
                 self.state,
                 archive_path,
                 author,
                 mod_name,
                 source=source,
+                extractors=extractors,
                 replace_existing=replace_existing,
                 preserve_assignment=preserve_assignment,
             )
@@ -1789,7 +1851,8 @@ class MainTUI:
             self._set_status("Download cancelled.")
             return
 
-        extractors = ensure_extractors(self.state)
+        extractors = ensure_extractors(self.common)
+        self._save_common()
         status_map: dict[int, str] = {j.idx: "Queued..." for j in jobs}
         status_lock = threading.Lock()
         result_queue: queue.Queue[_DownloadOutcome] = queue.Queue()
@@ -1927,7 +1990,7 @@ class MainTUI:
             "Import Local Mods",
             "Enter a path to an archive, mod folder, or folder containing multiple archives/folders:",
             "Import Path:",
-            initial=self.state.last_import_path,
+            initial=self.common.last_import_path,
             allow_tab_dir_complete=True,
             include_archives=True,
         )
@@ -1941,8 +2004,8 @@ class MainTUI:
             return
 
         resolved = target.resolve()
-        self.state.last_import_path = str(resolved) if resolved.is_dir() else f"{resolved.parent}/"
-        save_state(self.state, self.config_path)
+        self.common.last_import_path = str(resolved) if resolved.is_dir() else f"{resolved.parent}/"
+        self._save_common()
 
         try:
             is_single_mod_folder, items = discover_import_items(resolved)
@@ -1969,18 +2032,25 @@ class MainTUI:
                 self._set_status("Import cancelled.")
                 return
 
-        ensure_extractors(self.state)
+        extractors = ensure_extractors(self.common)
+        self._save_common()
         imported_count = 0
         backup_count = 0
         failures: list[str] = []
 
         for idx, item in enumerate(chosen, start=1):
             prog = f"{idx}/{len(chosen)}" if len(chosen) > 1 else ""
-            author = prompt_pick_author(self.stdscr, self.state, item.name, progress_label=prog)
+            author = prompt_pick_author(
+                self.stdscr,
+                self.state,
+                item.name,
+                progress_label=prog,
+                default_author=self.common.last_import_author,
+            )
             if not author:
                 continue
-            self.state.last_import_author = author
-            save_state(self.state, self.config_path)
+            self.common.last_import_author = author
+            self._save_common()
 
             raw_mod_name = item.name if item.is_dir() else archive_stem(item)
             mod_name = sanitize_folder_name(raw_mod_name, "imported_mod")
@@ -2027,6 +2097,7 @@ class MainTUI:
                         author,
                         mod_name,
                         source=None,
+                        extractors=extractors,
                         replace_existing=replace_existing,
                         preserve_assignment=False,
                     )
@@ -2379,14 +2450,36 @@ class MainTUI:
                 cursor = min(len(options) - 1, cursor + 1)
             elif key == "ENTER":
                 if cursor == 0:
+                    prev_store = self.state.mods_store
                     if run_path_setup(stdscr, self.state, allow_cancel=True):
+                        if self.multi_game_enabled and self.state.mods_store != prev_store:
+                            conflict = self.common.game_for_store(
+                                self.state.mods_store, exclude_game=self.game_name
+                            )
+                            if conflict is not None:
+                                self.state.mods_store = prev_store
+                                _show_message(
+                                    stdscr,
+                                    "Store Path Already Used",
+                                    f"That Mods Store is already used by '{conflict}'.",
+                                    is_error=True,
+                                )
+                                return
+                            self.common.games[self.game_name] = self.state.mods_store
+                            self.config_path = game_data_path(self.state.mods_store)
+                            self._save_common()
                         discover_and_merge(self.state)
                         sync_symlinks(self.state)
-                        save_state(self.state, self.config_path)
+                        self._save_game()
                         self._set_status("Updated folder paths and synced.")
                     return
                 if cursor == 1:
-                    _show_extractor_settings(stdscr, self.state, self.config_path)
+                    _show_extractor_settings(
+                        stdscr,
+                        self.common,
+                        self.config_dir,
+                        persist=self.multi_game_enabled,
+                    )
                 else:
                     return
 
@@ -2618,6 +2711,155 @@ class MainTUI:
                 )
             return
 
+    def _switch_active_game_state(
+        self,
+        game_name: str,
+        new_state: AppState,
+        game_path: Path,
+        status_msg: str,
+        warn: bool = False,
+    ) -> None:
+        self.game_name = game_name
+        self.state = new_state
+        self.config_path = game_path
+        self.filter_text = ""
+        self.collapsed_groups.clear()
+        self.available_updates.clear()
+        self.cursor = 0
+        self.scroll = 0
+        rows = self._build_rows()
+        for idx, r in enumerate(rows):
+            if r.kind == "mod":
+                self.cursor = idx
+                break
+        self._set_status(status_msg, warn=warn)
+
+    def _handle_switch_or_add_game(self) -> None:
+        if not self.multi_game_enabled:
+            self._set_status(
+                "Game switching is disabled in standalone --config mode.",
+                warn=True,
+            )
+            return
+
+        cursor = 0
+        games = self.common.managed_games()
+        if self.game_name in games:
+            cursor = 1 + games.index(self.game_name)
+
+        while True:
+            games = self.common.managed_games()
+            options: list[tuple[str, str]] = [("add", "+ Add game...")]
+            for g in games:
+                label = f"{g} (active)" if g == self.game_name else g
+                options.append(("game", label))
+
+            if cursor >= len(options):
+                cursor = max(0, len(options) - 1)
+
+            stdscr = self.stdscr
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+            _safe_addstr(stdscr, 1, 2, "Games — Switch or Add", _pair(PAIR_HEADER, curses.A_BOLD))
+            _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+
+            list_top = 4
+            list_height = max(2, height - 7)
+            scroll = max(0, cursor - list_height + 1) if cursor >= list_height else 0
+            for idx in range(scroll, min(len(options), scroll + list_height)):
+                y = list_top + (idx - scroll)
+                kind, label = options[idx]
+                selected = idx == cursor
+                prefix = "▸ " if selected else "  "
+                if kind == "add":
+                    attr = _pair(PAIR_ENABLED, curses.A_BOLD if selected else 0)
+                elif games[idx - 1] == self.game_name:
+                    attr = _pair(PAIR_HEADER, curses.A_BOLD)
+                else:
+                    attr = curses.A_BOLD if selected else 0
+                if selected:
+                    _fill_line(stdscr, y, curses.A_REVERSE)
+                    attr = curses.A_REVERSE | curses.A_BOLD
+                _safe_addstr(stdscr, y, 2, f"{prefix}{label}", attr)
+
+            _safe_addstr(
+                stdscr,
+                height - 2,
+                2,
+                "↑/↓ or j/k: Move | Enter: Switch / Add | Esc/q: Back",
+                _pair(PAIR_DIM, curses.A_DIM),
+            )
+            stdscr.refresh()
+
+            key = _read_key(stdscr)
+            if key == curses.KEY_RESIZE:
+                continue
+            if key in ("ESC", "q", "Q"):
+                return
+            if key in (curses.KEY_UP, "k"):
+                cursor = max(0, cursor - 1)
+            elif key in (curses.KEY_DOWN, "j"):
+                cursor = min(len(options) - 1, cursor + 1)
+            elif key == "ENTER":
+                kind, _ = options[cursor]
+                if kind == "add":
+                    self._save_game()
+                    added_res = _add_game_flow(stdscr, self.common, self.config_dir)
+                    if added_res is not None:
+                        new_name, new_state, new_path, msg = added_res
+                        self._switch_active_game_state(new_name, new_state, new_path, msg)
+                        return
+                else:
+                    chosen = games[cursor - 1]
+                    if chosen == self.game_name:
+                        return
+                    self._save_game()
+                    store_str = self.common.store_for_game(chosen) or ""
+                    if not store_str or not Path(store_str).expanduser().is_dir():
+                        updated_store = run_store_path_setup(stdscr, store_str, allow_cancel=True)
+                        if not updated_store:
+                            return
+                        conflict = self.common.game_for_store(updated_store, exclude_game=chosen)
+                        if conflict is not None:
+                            _show_message(
+                                stdscr,
+                                "Store Path Already Used",
+                                f"That Mods Store is already used by '{conflict}'.",
+                                is_error=True,
+                            )
+                            return
+                        store_str = updated_store
+                        self.common.games[chosen] = store_str
+                    self.common.last_game = chosen
+                    save_common_config(self.common, self.config_dir)
+                    gpath = game_data_path(store_str)
+                    new_state = load_state(gpath, mods_store=store_str) or AppState(
+                        mods_store=store_str
+                    )
+                    if not new_state.has_valid_paths:
+                        new_mods_dir = run_loader_path_setup(
+                            stdscr, new_state.mods_dir, allow_cancel=True
+                        )
+                        if not new_mods_dir:
+                            return
+                        new_state.mods_dir = new_mods_dir
+                        save_state(new_state, gpath)
+                    added_mods, removed_mods = discover_and_merge(new_state)
+                    pending = unassigned_mods(new_state)
+                    if pending and (not new_state.init_completed or added_mods):
+                        run_assignment_wizard(stdscr, new_state, gpath)
+                    sync = sync_symlinks(new_state)
+                    save_state(new_state, gpath)
+                    msg = f"Switched to '{chosen}'"
+                    if added_mods or removed_mods:
+                        msg += f" (+{len(added_mods)} / -{len(removed_mods)})"
+                    if sync.warnings:
+                        msg += f" — {'; '.join(sync.warnings)}"
+                    self._switch_active_game_state(
+                        chosen, new_state, gpath, msg + ".", warn=bool(sync.warnings)
+                    )
+                    return
+
     def run(self) -> None:
         # Initial cursor on first mod row if available
         initial_rows = self._build_rows()
@@ -2699,6 +2941,8 @@ class MainTUI:
                     self.cursor = 0
                     self.scroll = 0
                     self._set_status("Cleared filter.")
+            elif key in ("m", "M"):
+                self._handle_switch_or_add_game()
             elif key in ("r", "R"):
                 self._handle_rescan()
             elif key in ("w", "W"):
@@ -2716,8 +2960,376 @@ class MainTUI:
                 _show_help(self.stdscr)
 
 
-def launch_tui(state: AppState, config_path: Path | None, force_setup: bool = False) -> None:
-    """Initialize locale/curses and run setup, assignment wizard, and main TUI."""
+def _prompt_game_name(
+    stdscr: curses.window,
+    title: str,
+    subtitle: str,
+    initial: str = "",
+) -> str | None:
+    candidate = initial
+    while True:
+        raw = _prompt_text(stdscr, title, subtitle, "Game Name:", initial=candidate)
+        if not raw:
+            return None
+        try:
+            return validate_game_name(raw)
+        except ValueError as exc:
+            _show_message(stdscr, "Invalid Game Name", str(exc), is_error=True)
+            candidate = raw
+
+
+def _show_missing_mods_dialog(
+    stdscr: curses.window,
+    game_name: str,
+    missing: list[ModEntry],
+    backup_path: Path,
+) -> bool:
+    """Display missing mods found when adding an existing game config.
+
+    Returns True if user wants to download missing GameBanana mods (when any exist).
+    """
+    gb_count = sum(1 for m in missing if m.source is not None)
+    scroll = 0
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        _safe_addstr(
+            stdscr,
+            1,
+            2,
+            f"Missing Mods Detected for '{game_name}' ({len(missing)} item(s))",
+            _pair(PAIR_ALWAYS, curses.A_BOLD),
+        )
+        _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+        _safe_addstr(
+            stdscr,
+            3,
+            2,
+            f"Backup saved: {backup_path}",
+            _pair(PAIR_DIM, curses.A_DIM),
+        )
+
+        list_top = 5
+        list_height = max(2, height - 8)
+        for idx in range(scroll, min(len(missing), scroll + list_height)):
+            y = list_top + (idx - scroll)
+            m = missing[idx]
+            tag = "[GameBanana]" if m.source else "[Local / non-GB]"
+            attr = _pair(PAIR_ENABLED) if m.source else _pair(PAIR_ERROR)
+            _safe_addstr(stdscr, y, 2, f"- {m.mod_id}  {tag}", attr)
+
+        if gb_count > 0:
+            prompt = f"Download {gb_count} missing GameBanana mod(s) now? [y] Yes / [n] Skip (non-GB missing mods will be pruned)"
+        else:
+            prompt = "No GameBanana links on missing mods (remaining missing entries will be pruned). Press Enter to continue..."
+        _safe_addstr(stdscr, height - 2, 2, prompt, _pair(PAIR_HEADER, curses.A_BOLD))
+        stdscr.refresh()
+
+        key = _read_key(stdscr)
+        if key == curses.KEY_RESIZE:
+            continue
+        if key in (curses.KEY_UP, "k"):
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            if len(missing) > list_height:
+                scroll = min(len(missing) - list_height, scroll + 1)
+        elif gb_count > 0:
+            if key in ("y", "Y", "ENTER"):
+                return True
+            if key in ("n", "N", "ESC", "q", "Q"):
+                return False
+        else:
+            if key in ("ENTER", "ESC", "q", "Q", " "):
+                return False
+
+
+def _recover_missing_mods(
+    stdscr: curses.window,
+    common: CommonConfig,
+    new_state: AppState,
+    game_name: str,
+    backup_path: Path,
+) -> tuple[int, int, int]:
+    """Sync existing mods, show missing mods, download available GB mods, prune unavailable/missing.
+
+    Returns (restored_gb_count, pruned_unavailable_gb_count, pruned_other_count).
+    """
+    missing = find_missing_mods(new_state)
+    snapshots = {m.mod_id: (m.category, m.enabled, m.source) for m in missing}
+
+    # Link all mods that already exist on disk right away.
+    sync_symlinks(new_state)
+
+    if not missing:
+        return 0, 0, 0
+
+    # Restore snapshotted flags in memory until recovery finishes.
+    for mid, (cat, en, src) in snapshots.items():
+        if mid in new_state.mods:
+            new_state.mods[mid].category = cat
+            new_state.mods[mid].enabled = en
+            new_state.mods[mid].source = src
+
+    download_gb = _show_missing_mods_dialog(stdscr, game_name, missing, backup_path)
+    gb_missing = [m for m in missing if m.source is not None]
+    restored = 0
+    pruned_unavailable = 0
+
+    if download_gb and gb_missing:
+        extractors = ensure_extractors(common)
+        _draw_busy(
+            stdscr,
+            f"Recovering '{game_name}'",
+            f"Checking {len(gb_missing)} missing GameBanana mod(s)...",
+        )
+        infos: dict[str, GBModInfo] = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(gb_missing))) as pool:
+            fmap = {}
+            for m in gb_missing:
+                assert m.source is not None
+                fmap[pool.submit(fetch_mod_info, m.source.mod_id)] = m
+            for fut in as_completed(fmap):
+                m = fmap[fut]
+                try:
+                    info = fut.result()
+                    if not info.files:
+                        new_state.mods.pop(m.mod_id, None)
+                        pruned_unavailable += 1
+                    else:
+                        infos[m.mod_id] = info
+                except GameBananaUnavailableError:
+                    new_state.mods.pop(m.mod_id, None)
+                    pruned_unavailable += 1
+                except GameBananaError:
+                    pass
+
+        jobs: list[_DownloadJob] = []
+        job_mod_ids: dict[int, str] = {}
+        for m in gb_missing:
+            info = infos.get(m.mod_id)
+            if info is None or m.source is None:
+                continue
+            chosen_file = next(
+                (f for f in info.files if f.file_id == m.source.file_id),
+                next((f for f in info.files if not f.archived), info.files[0]),
+            )
+            idx = len(jobs)
+            jobs.append(
+                _DownloadJob(
+                    idx=idx,
+                    info=info,
+                    gb_file=chosen_file,
+                    author=m.author,
+                    mod_name=m.name,
+                    replace_existing=False,
+                )
+            )
+            job_mod_ids[idx] = m.mod_id
+
+        if jobs:
+            status_map: dict[int, str] = {j.idx: "Queued..." for j in jobs}
+            status_lock = threading.Lock()
+            result_queue: queue.Queue[_DownloadOutcome] = queue.Queue()
+
+            def _worker(job: _DownloadJob) -> None:
+                tmp_dir = Path(tempfile.mkdtemp(prefix="modman_rec_"))
+                archive_path = tmp_dir / job.gb_file.filename
+                staged_mod = tmp_dir / "staged" / job.mod_name
+                last_update = [0.0]
+
+                def _progress(read_bytes: int, total_bytes: int) -> None:
+                    now = time.monotonic()
+                    if now - last_update[0] < 0.12 and (total_bytes <= 0 or read_bytes < total_bytes):
+                        return
+                    last_update[0] = now
+                    msg = (
+                        f"Downloading {int(read_bytes * 100 / total_bytes)}%"
+                        if total_bytes > 0
+                        else f"Downloading {_format_size(read_bytes)}"
+                    )
+                    with status_lock:
+                        status_map[job.idx] = msg
+
+                try:
+                    download_file(job.gb_file.download_url, archive_path, progress_cb=_progress)
+                    with status_lock:
+                        status_map[job.idx] = "Extracting..."
+                    extract_archive_to_dir(archive_path, staged_mod, extractors)
+                    with status_lock:
+                        status_map[job.idx] = "Ready"
+                    result_queue.put(_DownloadOutcome(job=job, tmp_dir=tmp_dir, staged_mod=staged_mod))
+                except GameBananaUnavailableError as exc:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    result_queue.put(
+                        _DownloadOutcome(job=job, tmp_dir=None, staged_mod=None, error=f"UNAVAILABLE:{exc}")
+                    )
+                except (GameBananaError, ArchiveError, OSError) as exc:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    result_queue.put(
+                        _DownloadOutcome(job=job, tmp_dir=None, staged_mod=None, error=str(exc))
+                    )
+
+            done_count = 0
+            with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
+                for job in jobs:
+                    pool.submit(_worker, job)
+                while done_count < len(jobs):
+                    outcome: _DownloadOutcome | None = None
+                    while outcome is None:
+                        with status_lock:
+                            snap = dict(status_map)
+                        _draw_parallel_progress(stdscr, jobs, snap, done_count)
+                        try:
+                            outcome = result_queue.get(timeout=0.1)
+                        except queue.Empty:
+                            continue
+                    done_count += 1
+                    job = outcome.job
+                    orig_mid = job_mod_ids[job.idx]
+                    if outcome.error.startswith("UNAVAILABLE:"):
+                        new_state.mods.pop(orig_mid, None)
+                        pruned_unavailable += 1
+                        continue
+                    if outcome.error or outcome.staged_mod is None:
+                        continue
+                    cat, was_enabled, _ = snapshots[orig_mid]
+                    source = ModSource(
+                        provider="gamebanana",
+                        url=job.info.profile_url,
+                        mod_id=job.info.mod_id,
+                        file_id=job.gb_file.file_id,
+                        file_name=job.gb_file.filename,
+                        file_ts=job.gb_file.date_added,
+                        mod_ts=max(job.info.date_updated, job.info.date_modified),
+                        md5=job.gb_file.md5,
+                    )
+                    try:
+                        entry, _, _ = install_staged_mod(
+                            new_state,
+                            outcome.staged_mod,
+                            job.author,
+                            job.mod_name,
+                            source=source,
+                            replace_existing=False,
+                            preserve_assignment=True,
+                        )
+                        entry.category = cat
+                        entry.enabled = was_enabled
+                        restored += 1
+                    finally:
+                        if outcome.tmp_dir is not None:
+                            shutil.rmtree(outcome.tmp_dir, ignore_errors=True)
+
+    # Prune remaining missing entries (non-GB or unrecovered); info stays preserved in backup_path.
+    remaining_missing = find_missing_mods(new_state)
+    pruned_other = len(remaining_missing)
+    for m in remaining_missing:
+        new_state.mods.pop(m.mod_id, None)
+
+    return restored, pruned_unavailable, pruned_other
+
+
+def _add_game_flow(
+    stdscr: curses.window,
+    common: CommonConfig,
+    config_dir: Path | None,
+) -> tuple[str, AppState, Path, str] | None:
+    game_name = _prompt_game_name(
+        stdscr,
+        "Add Game",
+        "Enter a name for the game (tracked in config.json; data stored in <mods_store>/mods_data.json):",
+    )
+    if not game_name:
+        return None
+    existing = common.canonical_game_name(game_name)
+    if existing is not None:
+        _show_message(
+            stdscr,
+            "Already Managed",
+            f"Game '{existing}' is already managed. Refusing to add duplicate.",
+            is_error=True,
+        )
+        return None
+
+    store_str = run_store_path_setup(stdscr, allow_cancel=True)
+    if not store_str:
+        return None
+    conflict = common.game_for_store(store_str)
+    if conflict is not None:
+        _show_message(
+            stdscr,
+            "Store Path Already Used",
+            f"That Mods Store is already managed under game '{conflict}'.",
+            is_error=True,
+        )
+        return None
+
+    gpath = game_data_path(store_str)
+    if is_valid_game_json(gpath):
+        new_state = load_state(gpath, mods_store=store_str) or AppState(mods_store=store_str)
+        new_mods_dir = run_loader_path_setup(stdscr, new_state.mods_dir, allow_cancel=True)
+        if not new_mods_dir:
+            return None
+        new_state.mods_dir = new_mods_dir
+        backup_path = backup_game_json(game_name, gpath, config_dir)
+
+        restored, pruned_unavail, pruned_other = _recover_missing_mods(
+            stdscr, common, new_state, game_name, backup_path
+        )
+        added, _ = discover_and_merge(new_state)
+        pending = unassigned_mods(new_state)
+        if pending and (not new_state.init_completed or added):
+            run_assignment_wizard(stdscr, new_state, gpath)
+        sync_symlinks(new_state)
+
+        common.register_game(game_name, store_str)
+        save_common_config(common, config_dir)
+        save_state(new_state, gpath)
+
+        parts = [f"Added '{game_name}' from {gpath.name}"]
+        if restored:
+            parts.append(f"{restored} GB mod(s) downloaded")
+        if pruned_unavail:
+            parts.append(f"{pruned_unavail} unavailable GB pruned")
+        if pruned_other:
+            parts.append(f"{pruned_other} missing pruned")
+        msg = ", ".join(parts) + "."
+        if restored or pruned_unavail or pruned_other:
+            _show_message(stdscr, f"Added '{game_name}'", f"{msg}\nBackup: {backup_path}")
+        return game_name, new_state, gpath, msg
+
+    new_state = AppState(mods_store=store_str)
+    if gpath.exists():
+        _show_message(
+            stdscr,
+            "Invalid Existing mods_data.json",
+            f"{gpath} is not valid. Running fresh setup.",
+            is_error=True,
+        )
+    new_mods_dir = run_loader_path_setup(stdscr, allow_cancel=True)
+    if not new_mods_dir:
+        return None
+    new_state.mods_dir = new_mods_dir
+
+    common.register_game(game_name, store_str)
+    save_common_config(common, config_dir)
+
+    discover_and_merge(new_state)
+    if unassigned_mods(new_state):
+        run_assignment_wizard(stdscr, new_state, gpath)
+    sync_symlinks(new_state)
+    save_state(new_state, gpath)
+    return game_name, new_state, gpath, f"Added new game '{game_name}'."
+
+
+def launch_tui(
+    *,
+    config_dir: Path | None = None,
+    standalone_config_path: Path | None = None,
+    initial_game: str | None = None,
+    force_setup: bool = False,
+) -> None:
+    """Initialize locale/curses and run multi-game (or standalone) mod manager TUI."""
     locale.setlocale(locale.LC_ALL, "")
 
     def _app(stdscr: curses.window) -> None:
@@ -2730,25 +3342,135 @@ def launch_tui(state: AppState, config_path: Path | None, force_setup: bool = Fa
         stdscr.keypad(True)
         _init_colors()
 
-        if force_setup or not state.has_valid_paths:
+        if standalone_config_path is not None:
+            state = load_state(standalone_config_path) or AppState()
+            common = CommonConfig()
+            ensure_extractors(common)
+            if force_setup or not state.has_valid_paths:
+                if not run_path_setup(stdscr, state, allow_cancel=False):
+                    return
+                save_state(state, standalone_config_path, include_store=True)
+            added, removed = discover_and_merge(state)
+            pending = unassigned_mods(state)
+            if pending and (not state.init_completed or added):
+                run_assignment_wizard(stdscr, state, standalone_config_path)
+            sync = sync_symlinks(state)
+            save_state(state, standalone_config_path, include_store=True)
+            tui = MainTUI(
+                stdscr,
+                state,
+                standalone_config_path,
+                common=common,
+                game_name="",
+                config_dir=None,
+                multi_game_enabled=False,
+            )
+            if sync.warnings:
+                tui._set_status("; ".join(sync.warnings), warn=True)
+            elif added or removed:
+                tui._set_status(f"Synced library (+{len(added)} / -{len(removed)}).")
+            tui.run()
+            return
+
+        effective_dir = config_dir or default_config_dir()
+        common = load_common_config(effective_dir)
+        active_game = ""
+        state: AppState | None = None
+        game_path: Path | None = None
+
+        if common is None:
+            cfg_file = common_config_path(effective_dir)
+            if is_legacy_config_file(cfg_file):
+                gname = _prompt_game_name(
+                    stdscr,
+                    "Migrate Existing config.json",
+                    "Legacy config.json found! Enter a game name (moves game data to <mods_store>/mods_data.json):",
+                    initial="default",
+                )
+                if not gname:
+                    return
+                common, state, game_path = migrate_legacy_config(cfg_file, gname, effective_dir)
+                active_game = gname
+            else:
+                common = CommonConfig()
+                added_res = _add_game_flow(stdscr, common, effective_dir)
+                if added_res is None:
+                    return
+                active_game, state, game_path, _ = added_res
+
+        assert common is not None
+        managed = common.managed_games()
+        if not managed:
+            added_res = _add_game_flow(stdscr, common, effective_dir)
+            if added_res is None:
+                return
+            active_game, state, game_path, _ = added_res
+            managed = common.managed_games()
+
+        if not active_game:
+            if initial_game:
+                canonical = common.canonical_game_name(initial_game)
+                if canonical is None:
+                    _show_message(
+                        stdscr,
+                        "Unknown Game",
+                        f"Game '{initial_game}' is not in managed games ({', '.join(managed)}).",
+                        is_error=True,
+                    )
+                    return
+                active_game = canonical
+            elif common.last_game and common.has_managed_game(common.last_game):
+                active_game = common.canonical_game_name(common.last_game) or managed[0]
+            else:
+                active_game = managed[0]
+
+            common.last_game = active_game
+            store_str = common.store_for_game(active_game) or ""
+            if store_str and Path(store_str).expanduser().is_dir():
+                game_path = game_data_path(store_str)
+                state = load_state(game_path, mods_store=store_str) or AppState(
+                    mods_store=store_str
+                )
+            else:
+                state = AppState(mods_store=store_str)
+                game_path = None
+
+        assert state is not None
+        ensure_extractors(common)
+        save_common_config(common, effective_dir)
+
+        if force_setup or not state.has_valid_paths or game_path is None:
+            prev_store = state.mods_store
             if not run_path_setup(stdscr, state, allow_cancel=False):
                 return
-            save_state(state, config_path)
+            if state.mods_store != prev_store:
+                common.games[active_game] = state.mods_store
+                save_common_config(common, effective_dir)
+            game_path = game_data_path(state.mods_store)
+            save_state(state, game_path)
 
-        ensure_extractors(state)
+        # Scan and sync ONLY the active managed game on launch.
         added, removed = discover_and_merge(state)
         pending = unassigned_mods(state)
         if pending and (not state.init_completed or added):
-            run_assignment_wizard(stdscr, state, config_path)
+            run_assignment_wizard(stdscr, state, game_path)
 
         sync = sync_symlinks(state)
-        save_state(state, config_path)
+        save_state(state, game_path)
 
-        tui = MainTUI(stdscr, state, config_path)
+        tui = MainTUI(
+            stdscr,
+            state,
+            game_path,
+            common=common,
+            game_name=active_game,
+            config_dir=effective_dir,
+            multi_game_enabled=True,
+        )
         if sync.warnings:
             tui._set_status("; ".join(sync.warnings), warn=True)
         elif added or removed:
-            tui._set_status(f"Synced library (+{len(added)} / -{len(removed)}).")
+            tui._set_status(f"Synced '{active_game}' (+{len(added)} / -{len(removed)}).")
         tui.run()
 
     curses.wrapper(_app)

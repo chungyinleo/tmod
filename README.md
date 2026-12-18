@@ -4,7 +4,8 @@ A zero-dependency Python (`curses`) terminal user interface for managing folder-
 
 ## Features
 
-- **Folder Setup**: Prompts on first run for your **Mods Store** directory (`<store>/<author>/<mod>/`) and your mod loader's **Mods** directory, with `Tab` directory completion and persistent XDG configuration (`~/.config/mod_manager/config.json`).
+- **Folder Setup**: Prompts on first run for your **Mods Store** directory (`<store>/<author>/<mod>/`) and your mod loader's **Mods** directory, with `Tab` directory completion.
+- **Multi-Game Support**: Manage multiple games (`m` to switch or add games), opening directly to the last used game. Shared settings (`games`, `last_game`, `last_import_path`, `last_import_author`, `extractors`) live in `~/.config/mod_manager/config.json`, while each game's loader `mods_dir`, characters, and mods live inside that game's store at `<mods_store>/mods_data.json`. Existing legacy single-game `config.json` files are migrated automatically on launch.
 - **First-Launch & New-Mod Assignment Wizard**: Assign each mod to an existing character, create a new character, or mark it **Always On** (auto-enabled, not tied to a character).
 - **Per-Character Exclusivity**: Only one mod per character can be enabled at a time—enabling another mod for the same character automatically disables and unlinks the previous one.
 - **Safe Flat Symlinks**: Active mods are symlinked as `<Mods>/<author>__<mod>` so mods from different authors never collide, while unmanaged files or folders in `<Mods>` are left untouched.
@@ -34,9 +35,11 @@ pip install --user .
 ### Options
 
 ```text
---config PATH   Use a custom config JSON file
---setup         Re-run the folder path setup prompt on startup
---version       Show version and exit
+--config-dir DIR  Directory storing config.json
+--game NAME       Open a specific managed game on startup
+--config PATH     Use a standalone single-file config JSON (single-game mode)
+--setup           Re-run the folder path setup prompt on startup
+--version         Show version and exit
 ```
 
 ## Keybindings
@@ -57,6 +60,7 @@ pip install --user .
 | `/` | Filter mods by name, author, or character |
 | `Esc` | Clear active filter |
 | `r` | Rescan Mods Store for new or removed mods |
+| `m` | Switch game or add a new game config |
 | `w` | Run assignment wizard for unassigned mods |
 | `s` | Settings (folder paths & archive extractors) |
 | `?` or `h` | Show help |

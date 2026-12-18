@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import sys
 
 from . import __version__
-from .models import AppState, default_config_path, load_state
+from .models import default_config_dir
 from .tui import launch_tui
 
 
@@ -17,10 +16,22 @@ def build_parser() -> argparse.ArgumentParser:
         description="Simple Linux TUI mod manager using symlinks.",
     )
     parser.add_argument(
+        "--config-dir",
+        type=Path,
+        default=None,
+        help=f"Directory storing config.json (default: {default_config_dir()})",
+    )
+    parser.add_argument(
+        "--game",
+        type=str,
+        default=None,
+        help="Managed game name to open on startup (defaults to last used game).",
+    )
+    parser.add_argument(
         "--config",
         type=Path,
         default=None,
-        help=f"Path to config JSON (default: {default_config_path()})",
+        help="Use a standalone single-file game config JSON (disables multi-game switching).",
     )
     parser.add_argument(
         "--setup",
@@ -39,14 +50,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    config_path = args.config.expanduser() if args.config else default_config_path()
-    try:
-        state = load_state(config_path) or AppState()
-    except Exception as exc:
-        print(f"Failed to load config at {config_path}: {exc}", file=sys.stderr)
-        return 1
+    standalone = args.config.expanduser() if args.config else None
+    config_dir = args.config_dir.expanduser() if args.config_dir else None
 
-    launch_tui(state, config_path=config_path, force_setup=args.setup)
+    launch_tui(
+        config_dir=config_dir,
+        standalone_config_path=standalone,
+        initial_game=args.game,
+        force_setup=args.setup,
+    )
     return 0
 
 
