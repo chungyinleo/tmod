@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from typing import Literal
@@ -707,3 +708,54 @@ def rename_or_merge_author(
         renamed_mods=renamed_mods,
         sync=sync,
     )
+
+
+def _split_name_tokens(text: str) -> list[str]:
+    """Split text into lowercased word/camelCase alphanumeric tokens."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return [tok.casefold() for tok in re.findall(r"[^\W_]+", spaced)]
+
+
+def guess_character_for_mod(mod: ModEntry, characters: list[str]) -> str | None:
+    """Return the first matching character name found in mod's folder or archive name.
+
+    Supports multi-word character names (matching any component string), stopping at
+    the first match found. Short tokens (<=2 chars) require a token boundary match
+    to avoid false positives (e.g. 'Hu' inside 'Hud').
+    """
+    if not characters:
+        return None
+
+    candidates = [mod.name]
+    if mod.source and mod.source.file_name:
+        candidates.append(Path(mod.source.file_name).stem)
+
+    cand_data = [
+        (cand.casefold(), _split_name_tokens(cand), "".join(_split_name_tokens(cand)))
+        for cand in candidates
+        if cand
+    ]
+
+    # Pass 1: full character name match (ignoring spaces/separators).
+    for char in characters:
+        compact_char = "".join(_split_name_tokens(char))
+        if not compact_char:
+            continue
+        for _, cand_tokens, cand_compact in cand_data:
+            if len(compact_char) >= 3:
+                if compact_char in cand_compact:
+                    return char
+            elif compact_char in cand_tokens:
+                return char
+
+    # Pass 2: match any individual word/token of a multi-part character name.
+    for char in characters:
+        char_tokens = _split_name_tokens(char)
+        for tok in char_tokens:
+            for cand_lower, cand_tokens, _ in cand_data:
+                if tok in cand_tokens:
+                    return char
+                if len(tok) >= 3 and tok in cand_lower:
+                    return char
+
+    return None

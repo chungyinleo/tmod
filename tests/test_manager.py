@@ -12,6 +12,7 @@ from mod_manager.manager import (
     discover_and_merge,
     find_author_merge_conflicts,
     find_character_collision,
+    guess_character_for_mod,
     list_backups,
     rename_character,
     rename_or_merge_author,
@@ -19,7 +20,7 @@ from mod_manager.manager import (
     sync_symlinks,
     toggle_mod,
 )
-from mod_manager.models import ALWAYS_ON, AppState, load_state, save_state
+from mod_manager.models import ALWAYS_ON, AppState, ModEntry, ModSource, load_state, save_state
 from mod_manager.tui import MainTUI, _complete_dir_path
 
 
@@ -315,6 +316,44 @@ class ModManagerTests(unittest.TestCase):
 
         backups = list_backups(self.state)
         self.assertEqual(len(backups), 2)
+
+    def test_guess_character_for_mod(self) -> None:
+        chars = ["Hu Tao", "Raiden Shogun", "Soldier 11", "Yae Miko"]
+
+        # Full normalized match
+        m1 = ModEntry(author="a", name="hutao_summer_dress")
+        self.assertEqual(guess_character_for_mod(m1, chars), "Hu Tao")
+
+        # Multi-word character: matching 1 string is enough
+        m2 = ModEntry(author="a", name="shogun_kimono_v2")
+        self.assertEqual(guess_character_for_mod(m2, chars), "Raiden Shogun")
+
+        # Archive filename match when folder name doesn't mention character
+        m3 = ModEntry(
+            author="a",
+            name="CoolOutfit",
+            source=ModSource(
+                provider="gamebanana",
+                url="https://gamebanana.com/mods/1",
+                mod_id=1,
+                file_id=2,
+                file_name="mikoskin_final.7z",
+                file_ts=0,
+                mod_ts=0,
+            ),
+        )
+        self.assertEqual(guess_character_for_mod(m3, chars), "Yae Miko")
+
+        # Short token boundary protection: 'Hu' should not match 'Hud_Fix', '11' should not match 'v11'
+        m_hud = ModEntry(author="a", name="Hud_Fix_v11")
+        self.assertIsNone(guess_character_for_mod(m_hud, chars))
+
+        m_11 = ModEntry(author="a", name="11_BlackOutfit")
+        self.assertEqual(guess_character_for_mod(m_11, chars), "Soldier 11")
+
+        # Stops at the first match in characters list order
+        m_both = ModEntry(author="a", name="hutao_and_raiden_pack")
+        self.assertEqual(guess_character_for_mod(m_both, chars), "Hu Tao")
 
 
 if __name__ == "__main__":

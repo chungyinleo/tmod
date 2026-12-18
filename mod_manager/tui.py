@@ -31,6 +31,7 @@ from .manager import (
     ensure_extractors,
     find_author_merge_conflicts,
     find_character_collision,
+    guess_character_for_mod,
     install_mod_from_archive,
     list_backups,
     rename_character,
@@ -335,7 +336,15 @@ def prompt_assign_mod(
 ) -> Literal["assigned", "skipped", "quit", "cancelled"]:
     """Interactive picker to assign a mod to an existing character, new character, or Always On."""
     filter_text = ""
+    initial_chars = state.known_characters()
+    suggested: str | None = None
     cursor = 0
+    if mod.is_unassigned:
+        suggested = guess_character_for_mod(mod, initial_chars)
+        if suggested and suggested in initial_chars:
+            cursor = 2 + initial_chars.index(suggested)
+    elif not mod.is_always_on and mod.category in initial_chars:
+        cursor = 2 + initial_chars.index(mod.category)
 
     while True:
         chars = state.known_characters()
@@ -371,6 +380,9 @@ def prompt_assign_mod(
         if not mod.is_unassigned:
             curr = "Always On" if mod.is_always_on else str(mod.category)
             _safe_addstr(stdscr, 6, 2, f"Current: {curr}", _pair(PAIR_DIM))
+            list_top = 8
+        elif suggested:
+            _safe_addstr(stdscr, 6, 2, f"Match  : {suggested}", _pair(PAIR_ENABLED, curses.A_BOLD))
             list_top = 8
         else:
             list_top = 7
