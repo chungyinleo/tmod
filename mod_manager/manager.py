@@ -11,7 +11,13 @@ import shutil
 import tempfile
 from typing import Literal
 
-from .archive import ArchiveError, detect_extractors, extract_archive_to_dir
+from .archive import (
+    ArchiveError,
+    detect_extractors,
+    extract_archive_to_dir,
+    is_supported_archive,
+    stage_folder_to_dir,
+)
 from .models import ALWAYS_ON, AppState, ModEntry, ModSource, make_mod_id
 
 BACKUP_DIR_NAME = ".backups"
@@ -382,7 +388,7 @@ def install_staged_mod(
     staged_mod: Path,
     author: str,
     mod_name: str,
-    source: ModSource,
+    source: ModSource | None = None,
     *,
     replace_existing: bool = False,
     preserve_assignment: bool = False,
@@ -435,7 +441,7 @@ def install_mod_from_archive(
     archive_path: Path,
     author: str,
     mod_name: str,
-    source: ModSource,
+    source: ModSource | None = None,
     *,
     replace_existing: bool = False,
     preserve_assignment: bool = False,
@@ -458,6 +464,70 @@ def install_mod_from_archive(
             replace_existing=replace_existing,
             preserve_assignment=preserve_assignment,
         )
+
+
+def install_mod_from_folder(
+    state: AppState,
+    src_dir: Path,
+    author: str,
+    mod_name: str,
+    *,
+    replace_existing: bool = False,
+    preserve_assignment: bool = False,
+) -> tuple[ModEntry, Path | None, SyncResult]:
+    """Copy an existing mod folder safely into mods_store/<author>/<mod_name>."""
+    with tempfile.TemporaryDirectory(prefix="modman_install_") as tmp:
+        staged_mod = Path(tmp) / mod_name
+        stage_folder_to_dir(src_dir, staged_mod)
+        return install_staged_mod(
+            state,
+            staged_mod,
+            author,
+            mod_name,
+            source=None,
+            replace_existing=replace_existing,
+            preserve_assignment=preserve_assignment,
+        )
+
+
+def known_authors(state: AppState) -> list[str]:
+    """Return sorted unique list of all known author folder names."""
+    authors = {m.author for m in state.mods.values()}
+    store = state.store_path
+    if store.is_dir():
+        for entry in store.iterdir():
+            if not entry.name.startswith(".") and entry.is_dir():
+                authors.add(entry.name)
+    return sorted(authors, key=str.casefold)
+
+
+def discover_import_items(path: Path) -> tuple[bool, list[Path]]:
+    """Inspect a local file or directory and return (is_single_mod_folder, items).
+
+    - If path is a supported archive file, returns (False, [path]).
+    - If path is a directory containing root .ini files and no archives, returns (True, [path]).
+    - Otherwise returns (False, [subdirs and supported archives inside path]).
+    """
+    if not path.exists():
+        raise FileNotFoundError(f"Path does not exist: {path}")
+    if path.is_file():
+        if not is_supported_archive(path):
+            raise ArchiveError(f"Unsupported archive format: {path.name}")
+        return False, [path]
+    if not path.is_dir():
+        raise ArchiveError(f"Unsupported path type: {path}")
+
+    visible = sorted(
+        (p for p in path.iterdir() if not p.name.startswith(".")),
+        key=lambda p: (not p.is_dir(), p.name.casefold()),
+    )
+    has_root_ini = any(p.is_file() and p.suffix.lower() == ".ini" for p in visible)
+    archives = [p for p in visible if is_supported_archive(p)]
+    if has_root_ini and not archives:
+        return True, [path]
+
+    items = [p for p in visible if p.is_dir() or is_supported_archive(p)]
+    return False, items
 
 
 @dataclass

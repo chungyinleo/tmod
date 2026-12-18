@@ -34,6 +34,27 @@ def detect_extractors() -> dict[str, str]:
     return detected
 
 
+def is_supported_archive(path: Path) -> bool:
+    """Return True if path has a supported archive extension."""
+    if not path.is_file():
+        return False
+    try:
+        _archive_format(path)
+        return True
+    except ArchiveError:
+        return False
+
+
+def archive_stem(path: Path) -> str:
+    """Return filename without archive suffix (including compound .tar.* suffixes)."""
+    name = path.name
+    lower = name.lower()
+    for ext in (".tar.gz", ".tar.xz", ".tar.bz2"):
+        if lower.endswith(ext):
+            return name[: -len(ext)]
+    return path.stem
+
+
 def _archive_format(archive_path: Path) -> str:
     name = archive_path.name.lower()
     if name.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar")):
@@ -166,6 +187,31 @@ def extract_archive_to_dir(
         shutil.move(str(content_root), str(dest_mod_dir))
 
     # Defensive assertion: never allow .ini files directly inside the author directory.
+    author_dir = dest_mod_dir.parent
+    stray_inis = [p for p in author_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ini"]
+    if stray_inis:
+        raise ArchiveError(
+            f"Safety check failed: unexpected .ini files in author folder {author_dir}"
+        )
+
+
+def stage_folder_to_dir(src_dir: Path, dest_mod_dir: Path) -> None:
+    """Copy an existing mod directory safely into dest_mod_dir (which must not exist)."""
+    if not src_dir.is_dir():
+        raise ArchiveError(f"Source directory does not exist: {src_dir}")
+    if dest_mod_dir.exists():
+        raise ArchiveError(f"Destination already exists: {dest_mod_dir}")
+
+    with tempfile.TemporaryDirectory(prefix="modman_stage_") as tmp:
+        stage_dir = Path(tmp) / "stage"
+        shutil.copytree(src_dir, stage_dir, symlinks=True)
+        _sanitize_extracted_tree(stage_dir)
+        content_root = _unwrap_single_root_dir(stage_dir)
+        if not any(content_root.iterdir()):
+            raise ArchiveError(f"Folder contains no mod files: {src_dir.name}")
+        dest_mod_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(content_root), str(dest_mod_dir))
+
     author_dir = dest_mod_dir.parent
     stray_inis = [p for p in author_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ini"]
     if stray_inis:

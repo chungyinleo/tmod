@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 import zipfile
 
-from mod_manager.archive import ArchiveError, detect_extractors, extract_archive_to_dir
+from mod_manager.archive import ArchiveError, archive_stem, detect_extractors, extract_archive_to_dir
 from mod_manager.gamebanana import (
     GameBananaError,
     evaluate_mod_update,
@@ -21,15 +21,18 @@ from mod_manager.manager import (
     assign_mod,
     clean_backups,
     discover_and_merge,
+    discover_import_items,
     ensure_extractors,
     install_mod_from_archive,
+    install_mod_from_folder,
     install_staged_mod,
+    known_authors,
     list_backups,
     scan_store,
     toggle_mod,
 )
 from mod_manager.models import AppState, ModEntry, ModSource, load_state, save_state
-from mod_manager.tui import _prompt_multi_urls
+from mod_manager.tui import _prompt_multi_urls, prompt_pick_author
 
 
 class GameBananaAndArchiveTests(unittest.TestCase):
@@ -357,6 +360,96 @@ class GameBananaAndArchiveTests(unittest.TestCase):
             urls,
             ["https://gamebanana.com/mods/1", "https://gamebanana.com/mods/2"],
         )
+
+    def test_local_import_discovery_folder_install_and_remembered_path(self) -> None:
+        drop = self.root / "downloads"
+        drop.mkdir()
+        (drop / "notes.txt").write_text("ignore me", encoding="utf-8")
+        (drop / ".hidden_dir").mkdir()
+
+        # Archive inside drop folder
+        arc = drop / "patreon_raiden.tar.gz"
+        self.assertEqual(archive_stem(arc), "patreon_raiden")
+
+        import tarfile
+
+        src_for_tar = self.root / "tar_src" / "InnerMod"
+        src_for_tar.mkdir(parents=True)
+        (src_for_tar / "mod.ini").write_text("[TarMod]\n", encoding="utf-8")
+        with tarfile.open(arc, "w:gz") as tf:
+            tf.add(src_for_tar, arcname="InnerMod")
+
+        # Subfolder mod inside drop folder (with nested wrapper)
+        sub_mod = drop / "HutaoMod"
+        (sub_mod / "HutaoMod").mkdir(parents=True)
+        (sub_mod / "HutaoMod" / "mod.ini").write_text("[FolderMod]\n", encoding="utf-8")
+
+        is_single, items = discover_import_items(drop)
+        self.assertFalse(is_single)
+        self.assertEqual([p.name for p in items], ["HutaoMod", "patreon_raiden.tar.gz"])
+
+        # Direct single mod folder (root contains .ini and no archives)
+        direct_mod = self.root / "DirectMod"
+        direct_mod.mkdir()
+        (direct_mod / "mod.ini").write_text("[Direct]\n", encoding="utf-8")
+        is_single2, items2 = discover_import_items(direct_mod)
+        self.assertTrue(is_single2)
+        self.assertEqual(items2, [direct_mod])
+
+        # Install folder and archive under author
+        e1, _, _ = install_mod_from_folder(self.state, sub_mod, "PatreonCreator", "HutaoMod")
+        e2, _, _ = install_mod_from_archive(
+            self.state, arc, "PatreonCreator", archive_stem(arc), source=None
+        )
+        self.assertIsNone(e1.source)
+        self.assertIsNone(e2.source)
+        self.assertTrue((self.store / "PatreonCreator" / "HutaoMod" / "mod.ini").is_file())
+        self.assertTrue((self.store / "PatreonCreator" / "patreon_raiden" / "mod.ini").is_file())
+        self.assertEqual(known_authors(self.state), ["PatreonCreator"])
+        # Source folder in drop remains untouched
+        self.assertTrue((sub_mod / "HutaoMod" / "mod.ini").is_file())
+
+        # Remembered import path & author persist in config JSON
+        self.state.last_import_path = str(drop)
+        self.state.last_import_author = "PatreonCreator"
+        cfg = self.root / "config.json"
+        save_state(self.state, cfg)
+        reloaded = load_state(cfg)
+        assert reloaded is not None
+        self.assertEqual(reloaded.last_import_path, str(drop))
+        self.assertEqual(reloaded.last_import_author, "PatreonCreator")
+
+        # Duplicate archive with same stem (e.g. .zip vs .tar.gz) triggers collision
+        dup_zip = drop / "patreon_raiden.zip"
+        with zipfile.ZipFile(dup_zip, "w") as zf:
+            zf.writestr("mod.ini", "[Dup]\n")
+        with self.assertRaises(FileExistsError):
+            install_mod_from_archive(
+                self.state, dup_zip, "PatreonCreator", archive_stem(dup_zip), source=None
+            )
+
+        # prompt_pick_author places cursor on last_import_author
+        (self.store / "AlphaAuthor").mkdir()
+
+        class _EnterWin:
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 80)
+
+            def erase(self) -> None:
+                pass
+
+            def refresh(self) -> None:
+                pass
+
+            def addstr(self, *_args, **_kwargs) -> None:
+                pass
+
+            def get_wch(self) -> str:
+                return "\n"
+
+        with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
+            chosen_author = prompt_pick_author(_EnterWin(), self.state, "next_mod.zip")  # type: ignore[arg-type]
+        self.assertEqual(chosen_author, "PatreonCreator")
 
 
 if __name__ == "__main__":

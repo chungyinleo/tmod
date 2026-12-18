@@ -15,7 +15,13 @@ import threading
 import time
 from typing import Literal
 
-from .archive import ArchiveError, detect_extractors, extract_archive_to_dir
+from .archive import (
+    ArchiveError,
+    archive_stem,
+    detect_extractors,
+    extract_archive_to_dir,
+    is_supported_archive,
+)
 from .gamebanana import (
     GBFile,
     GBModInfo,
@@ -33,12 +39,15 @@ from .manager import (
     author_exists,
     clean_backups,
     discover_and_merge,
+    discover_import_items,
     ensure_extractors,
     find_author_merge_conflicts,
     find_character_collision,
     guess_character_for_mod,
     install_mod_from_archive,
+    install_mod_from_folder,
     install_staged_mod,
+    known_authors,
     list_backups,
     rename_character,
     rename_or_merge_author,
@@ -134,8 +143,8 @@ def _read_key(win: curses.window) -> int | str:
     return ch
 
 
-def _complete_dir_path(raw: str) -> tuple[str, list[str]]:
-    """Return (completed_path, matching_directory_names) for Tab completion."""
+def _complete_dir_path(raw: str, include_archives: bool = False) -> tuple[str, list[str]]:
+    """Return (completed_path, matching_names) for Tab completion."""
     if not raw:
         raw = "~/"
     expanded = Path(raw).expanduser()
@@ -149,18 +158,23 @@ def _complete_dir_path(raw: str) -> tuple[str, list[str]]:
     if not parent.is_dir():
         return raw, []
 
-    matches = sorted(
-        p.name
+    candidates = [
+        p
         for p in parent.iterdir()
-        if p.is_dir() and p.name.startswith(prefix) and not (prefix == "" and p.name.startswith("."))
-    )
+        if p.name.startswith(prefix)
+        and not (prefix == "" and p.name.startswith("."))
+        and (p.is_dir() or (include_archives and is_supported_archive(p)))
+    ]
+    candidates.sort(key=lambda p: (not p.is_dir(), p.name.casefold()))
+    matches = [p.name for p in candidates]
     if not matches:
         return raw, []
 
     if len(matches) == 1:
-        chosen = matches[0]
+        chosen = candidates[0]
         base_prefix = raw[: len(raw) - len(prefix)]
-        return f"{base_prefix}{chosen}/", matches
+        suffix = "/" if chosen.is_dir() else ""
+        return f"{base_prefix}{chosen.name}{suffix}", matches
 
     # Expand to longest common prefix of matches.
     common = matches[0]
@@ -179,6 +193,7 @@ def _prompt_text(
     initial: str = "",
     allow_tab_dir_complete: bool = False,
     allow_empty: bool = False,
+    include_archives: bool = False,
 ) -> str | None:
     """Render a centered/full-screen text input dialog. Returns None on Esc."""
     buf = initial
@@ -226,7 +241,7 @@ def _prompt_text(
             hint = ""
             error = ""
         elif key == "TAB" and allow_tab_dir_complete:
-            new_buf, matches = _complete_dir_path(buf)
+            new_buf, matches = _complete_dir_path(buf, include_archives=include_archives)
             buf = new_buf
             if len(matches) > 1:
                 preview = ", ".join(matches[:8])
@@ -555,6 +570,7 @@ def _show_help(stdscr: curses.window) -> None:
         ]),
         ("GameBanana & Backups", [
             ("d", "Download one or many mods in parallel from GameBanana"),
+            ("i", "Import local archive(s) or mod folder(s) from disk"),
             ("u / U", "Check selected mod / all tracked mods for updates"),
             ("b", "View and clean mod backups in .backups"),
         ]),
@@ -1033,6 +1049,263 @@ def _draw_parallel_progress(
     stdscr.refresh()
 
 
+def _pick_import_items(
+    stdscr: curses.window,
+    base_dir: Path,
+    items: list[Path],
+) -> list[Path]:
+    """Multi-select picker for local archives and mod folders inside base_dir."""
+    selected: set[int] = set()
+    cursor = 0
+    scroll = 0
+
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        _safe_addstr(
+            stdscr,
+            1,
+            2,
+            f"Import Local Mods — {base_dir}",
+            _pair(PAIR_HEADER, curses.A_BOLD),
+        )
+        _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+        _safe_addstr(
+            stdscr,
+            3,
+            2,
+            "Select archive(s) or folder(s) to import (Space to multi-select, a to toggle all):",
+            _pair(PAIR_DIM),
+        )
+
+        list_top = 5
+        list_height = max(2, height - list_top - 3)
+        if cursor < scroll:
+            scroll = cursor
+        elif cursor >= scroll + list_height:
+            scroll = cursor - list_height + 1
+
+        for idx in range(scroll, min(len(items), scroll + list_height)):
+            y = list_top + (idx - scroll)
+            item = items[idx]
+            is_cur = idx == cursor
+            checked = "[x]" if idx in selected else "[ ]"
+            kind_tag = "[DIR]" if item.is_dir() else "[ARC]"
+            extra = ""
+            if item.is_file():
+                try:
+                    extra = f"  ({_format_size(item.stat().st_size)})"
+                except OSError:
+                    pass
+            line = f"{checked} {kind_tag} {item.name}{extra}"
+            if is_cur:
+                _fill_line(stdscr, y, curses.A_REVERSE)
+                _safe_addstr(stdscr, y, 2, line, curses.A_REVERSE | curses.A_BOLD)
+            elif item.is_dir():
+                _safe_addstr(stdscr, y, 2, line, _pair(PAIR_HEADER))
+            else:
+                _safe_addstr(stdscr, y, 2, line)
+
+        _safe_addstr(
+            stdscr,
+            height - 2,
+            2,
+            f"Space: Toggle | a: All/None | Enter: Import ({len(selected)} selected, or current) | Esc: Cancel",
+            _pair(PAIR_DIM, curses.A_DIM),
+        )
+        stdscr.refresh()
+
+        key = _read_key(stdscr)
+        if key == curses.KEY_RESIZE:
+            continue
+        if key in ("ESC", "q", "Q"):
+            return []
+        if key in (curses.KEY_UP, "k"):
+            cursor = max(0, cursor - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            cursor = min(len(items) - 1, cursor + 1)
+        elif key == curses.KEY_PPAGE:
+            cursor = max(0, cursor - list_height)
+        elif key == curses.KEY_NPAGE:
+            cursor = min(len(items) - 1, cursor + list_height)
+        elif key == " ":
+            if cursor in selected:
+                selected.remove(cursor)
+            else:
+                selected.add(cursor)
+        elif key in ("a", "A"):
+            if len(selected) == len(items):
+                selected.clear()
+            else:
+                selected = set(range(len(items)))
+        elif key == "ENTER":
+            if not selected:
+                return [items[cursor]]
+            return [items[i] for i in sorted(selected)]
+
+
+def prompt_pick_author(
+    stdscr: curses.window,
+    state: AppState,
+    item_label: str,
+    progress_label: str = "",
+) -> str | None:
+    """Interactive picker to choose an existing author or type a new one (no auto-match)."""
+    filter_text = ""
+    initial_authors = known_authors(state)
+    cursor = 0
+    if state.last_import_author and state.last_import_author in initial_authors:
+        cursor = 1 + initial_authors.index(state.last_import_author)
+
+    while True:
+        authors = known_authors(state)
+        if filter_text:
+            needle = filter_text.casefold()
+            authors = [a for a in authors if needle in a.casefold()]
+
+        options: list[tuple[str, str]] = [("new", "+ Create new author...")]
+        for auth in authors:
+            options.append(("author", auth))
+
+        if cursor >= len(options):
+            cursor = max(0, len(options) - 1)
+
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        header = "Select Author for Import"
+        if progress_label:
+            header = f"Select Author for Import ({progress_label})"
+        _safe_addstr(stdscr, 1, 2, header, _pair(PAIR_HEADER, curses.A_BOLD))
+        _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+        _safe_addstr(stdscr, 4, 2, f"Item: {item_label}", curses.A_BOLD)
+
+        list_top = 6
+        if filter_text:
+            _safe_addstr(
+                stdscr,
+                list_top,
+                2,
+                f"Filter authors: {filter_text}  (Esc to clear)",
+                _pair(PAIR_ALWAYS),
+            )
+            list_top += 2
+        else:
+            _safe_addstr(
+                stdscr,
+                list_top,
+                2,
+                "Choose an existing author or create a new one (press / to filter):",
+                _pair(PAIR_DIM),
+            )
+            list_top += 1
+
+        list_height = max(3, height - list_top - 3)
+        scroll = 0
+        if cursor >= list_height:
+            scroll = cursor - list_height + 1
+
+        for idx in range(scroll, min(len(options), scroll + list_height)):
+            y = list_top + (idx - scroll)
+            kind, label = options[idx]
+            selected = idx == cursor
+            prefix = "▸ " if selected else "  "
+            if kind == "new":
+                text = f"{prefix}{label}"
+                attr = _pair(PAIR_ENABLED, curses.A_BOLD if selected else 0)
+            else:
+                text = f"{prefix}  {label}"
+                attr = curses.A_BOLD if selected else 0
+            if selected:
+                _fill_line(stdscr, y, curses.A_REVERSE)
+                attr = curses.A_REVERSE | curses.A_BOLD
+            _safe_addstr(stdscr, y, 2, text, attr)
+
+        _safe_addstr(
+            stdscr,
+            height - 2,
+            2,
+            "↑/↓ or j/k: Move | Enter: Select | /: Filter | n: New Author | Esc/q: Skip item",
+            _pair(PAIR_DIM, curses.A_DIM),
+        )
+        stdscr.refresh()
+
+        key = _read_key(stdscr)
+        if key == curses.KEY_RESIZE:
+            continue
+        if key in (curses.KEY_UP, "k"):
+            cursor = max(0, cursor - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            cursor = min(len(options) - 1, cursor + 1)
+        elif key == curses.KEY_PPAGE:
+            cursor = max(0, cursor - list_height)
+        elif key == curses.KEY_NPAGE:
+            cursor = min(len(options) - 1, cursor + list_height)
+        elif key == "g":
+            cursor = 0
+        elif key == "G":
+            cursor = max(0, len(options) - 1)
+        elif key == "ESC":
+            if filter_text:
+                filter_text = ""
+                cursor = 0
+            else:
+                return None
+        elif key in ("q", "Q"):
+            return None
+        elif key == "/":
+            new_filter = _prompt_text(
+                stdscr,
+                "Filter Authors",
+                "Filter existing authors (empty to clear):",
+                "Filter:",
+                initial=filter_text,
+                allow_empty=True,
+            )
+            if new_filter is not None:
+                filter_text = new_filter
+                cursor = 1 if authors else 0
+        elif key in ("\x0e", "n", "N"):
+            new_author = _prompt_text(
+                stdscr,
+                "New Author",
+                f"Enter author name for {item_label}:",
+                "Author Name:",
+                initial=filter_text,
+            )
+            if new_author:
+                sanitized = sanitize_folder_name(new_author, "")
+                if sanitized and sanitized != ".backups":
+                    return sanitized
+                _show_message(
+                    stdscr,
+                    "Invalid Author Name",
+                    f"'{new_author}' cannot be used as an author folder name.",
+                    is_error=True,
+                )
+        elif key == "ENTER":
+            kind, label = options[cursor]
+            if kind == "new":
+                new_author = _prompt_text(
+                    stdscr,
+                    "New Author",
+                    f"Enter author name for {item_label}:",
+                    "Author Name:",
+                    initial=filter_text,
+                )
+                if new_author:
+                    sanitized = sanitize_folder_name(new_author, "")
+                    if sanitized and sanitized != ".backups":
+                        return sanitized
+                    _show_message(
+                        stdscr,
+                        "Invalid Author Name",
+                        f"'{new_author}' cannot be used as an author folder name.",
+                        is_error=True,
+                    )
+            else:
+                return label
+
+
 class MainTUI:
     """Main interactive TUI browser for managing mods."""
 
@@ -1255,7 +1528,7 @@ class MainTUI:
         status_attr = _pair(PAIR_ERROR if self.status_is_warn else PAIR_ENABLED)
         _safe_addstr(self.stdscr, status_y, 1, self.status_msg, status_attr)
 
-        footer = "Space: Toggle | Tab: View | a: Assign | e: Rename | d: Download | u/U: Update | b: Backups | ?: Help | q: Quit"
+        footer = "Space: Toggle | Tab: View | a: Assign | e: Rename | d: Download | i: Import | u/U: Update | ?: Help | q: Quit"
         _safe_addstr(self.stdscr, height - 1, 1, footer, _pair(PAIR_DIM, curses.A_DIM))
         self.stdscr.refresh()
         return list_height
@@ -1647,6 +1920,143 @@ class MainTUI:
             self._set_status(", ".join(parts) + ".", warn=bool(failures))
         elif failures:
             self._set_status(failures[0], warn=True)
+
+    def _handle_import(self) -> None:
+        raw_path = _prompt_text(
+            self.stdscr,
+            "Import Local Mods",
+            "Enter a path to an archive, mod folder, or folder containing multiple archives/folders:",
+            "Import Path:",
+            initial=self.state.last_import_path,
+            allow_tab_dir_complete=True,
+            include_archives=True,
+        )
+        if not raw_path:
+            return
+
+        target = Path(raw_path).expanduser()
+        if not target.exists():
+            _show_message(self.stdscr, "Import Error", f"Path does not exist: {target}", is_error=True)
+            self._set_status(f"Import path not found: {target}", warn=True)
+            return
+
+        resolved = target.resolve()
+        self.state.last_import_path = str(resolved) if resolved.is_dir() else f"{resolved.parent}/"
+        save_state(self.state, self.config_path)
+
+        try:
+            is_single_mod_folder, items = discover_import_items(resolved)
+        except (ArchiveError, OSError) as exc:
+            _show_message(self.stdscr, "Import Error", str(exc), is_error=True)
+            self._set_status(str(exc), warn=True)
+            return
+
+        if not items:
+            _show_message(
+                self.stdscr,
+                "Nothing to Import",
+                f"No supported archives or subfolders found in: {resolved}",
+                is_error=True,
+            )
+            self._set_status("No importable archives or folders found.", warn=True)
+            return
+
+        if is_single_mod_folder or resolved.is_file():
+            chosen = items
+        else:
+            chosen = _pick_import_items(self.stdscr, resolved, items)
+            if not chosen:
+                self._set_status("Import cancelled.")
+                return
+
+        ensure_extractors(self.state)
+        imported_count = 0
+        backup_count = 0
+        failures: list[str] = []
+
+        for idx, item in enumerate(chosen, start=1):
+            prog = f"{idx}/{len(chosen)}" if len(chosen) > 1 else ""
+            author = prompt_pick_author(self.stdscr, self.state, item.name, progress_label=prog)
+            if not author:
+                continue
+            self.state.last_import_author = author
+            save_state(self.state, self.config_path)
+
+            raw_mod_name = item.name if item.is_dir() else archive_stem(item)
+            mod_name = sanitize_folder_name(raw_mod_name, "imported_mod")
+
+            replace_existing = False
+            while (self.state.store_path / author / mod_name).exists():
+                action = _resolve_collision(self.stdscr, author, mod_name)
+                if action == "cancel":
+                    mod_name = ""
+                    break
+                if action == "backup_replace":
+                    replace_existing = True
+                    break
+                renamed = _prompt_text(
+                    self.stdscr,
+                    "Rename Imported Mod",
+                    f"Enter a new folder name under {author}/:",
+                    "Folder Name:",
+                    initial=mod_name,
+                )
+                if not renamed:
+                    mod_name = ""
+                    break
+                mod_name = sanitize_folder_name(renamed, mod_name)
+
+            if not mod_name:
+                continue
+
+            _draw_busy(self.stdscr, "Importing Mod", f"Importing {item.name} -> {author}/{mod_name}...")
+            try:
+                if item.is_dir():
+                    entry, backup_path, sync = install_mod_from_folder(
+                        self.state,
+                        item,
+                        author,
+                        mod_name,
+                        replace_existing=replace_existing,
+                        preserve_assignment=False,
+                    )
+                else:
+                    entry, backup_path, sync = install_mod_from_archive(
+                        self.state,
+                        item,
+                        author,
+                        mod_name,
+                        source=None,
+                        replace_existing=replace_existing,
+                        preserve_assignment=False,
+                    )
+            except (ArchiveError, OSError) as exc:
+                _show_message(self.stdscr, "Import Failed", f"{item.name}: {exc}", is_error=True)
+                failures.append(f"{item.name}: {exc}")
+                continue
+
+            imported_count += 1
+            if backup_path is not None:
+                backup_count += 1
+            if sync.warnings:
+                self._set_status("; ".join(sync.warnings), warn=True)
+            save_state(self.state, self.config_path)
+
+            if entry.is_unassigned:
+                prompt_assign_mod(self.stdscr, self.state, entry, progress_label=prog)
+                save_state(self.state, self.config_path)
+
+        if imported_count:
+            parts = [f"Imported {imported_count} mod(s)"]
+            if backup_count:
+                parts.append(f"{backup_count} backed up")
+            if failures:
+                parts.append(f"{len(failures)} failed")
+            self._set_status(", ".join(parts) + ".", warn=bool(failures))
+        elif failures:
+            self._set_status(failures[0], warn=True)
+        else:
+            self._set_status("Import skipped / cancelled.")
 
     def _apply_mod_update(self, mod: ModEntry, info: GBModInfo) -> bool:
         assert mod.source is not None
@@ -2262,6 +2672,8 @@ class MainTUI:
                 self._handle_rename_group(rows)
             elif key in ("d", "D"):
                 self._handle_download()
+            elif key in ("i", "I"):
+                self._handle_import()
             elif key == "u":
                 self._handle_check_single_update(rows)
             elif key == "U":

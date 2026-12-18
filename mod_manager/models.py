@@ -123,6 +123,8 @@ class AppState:
 
     mods_store: str = ""
     mods_dir: str = ""
+    last_import_path: str = ""
+    last_import_author: str = ""
     init_completed: bool = False
     characters: list[str] = field(default_factory=list)
     mods: dict[str, ModEntry] = field(default_factory=dict)
@@ -172,6 +174,8 @@ class AppState:
             "version": self.version,
             "mods_store": self.mods_store,
             "mods_dir": self.mods_dir,
+            "last_import_path": self.last_import_path,
+            "last_import_author": self.last_import_author,
             "init_completed": self.init_completed,
             "extractors_checked": self.extractors_checked,
             "extractors": dict(sorted(self.extractors.items())),
@@ -198,6 +202,8 @@ class AppState:
             version=int(data.get("version", CONFIG_VERSION)),
             mods_store=str(data.get("mods_store", "")),
             mods_dir=str(data.get("mods_dir", "")),
+            last_import_path=str(data.get("last_import_path", "")),
+            last_import_author=str(data.get("last_import_author", "")),
             init_completed=bool(data.get("init_completed", False)),
             extractors_checked=bool(data.get("extractors_checked", False)),
             extractors=extractors,
