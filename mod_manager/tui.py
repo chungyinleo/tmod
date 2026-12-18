@@ -36,9 +36,12 @@ from .gamebanana import (
 )
 from .manager import (
     AuthorConflictResolution,
+    SyncResult,
+    apply_new_mod_selections,
     assign_mod,
     author_exists,
     clean_backups,
+    default_staged_enable_set,
     discover_and_merge,
     discover_import_items,
     ensure_extractors,
@@ -54,7 +57,9 @@ from .manager import (
     rename_character,
     rename_or_merge_author,
     sync_symlinks,
+    toggle_all_staged_mods,
     toggle_mod,
+    toggle_staged_mod,
     unassigned_mods,
 )
 from .models import (
@@ -392,6 +397,7 @@ def prompt_assign_mod(
     mod: ModEntry,
     progress_label: str = "",
     wizard_mode: bool = False,
+    defer_enable: bool = False,
 ) -> Literal["assigned", "skipped", "quit", "cancelled"]:
     """Interactive picker to assign a mod to an existing character, new character, or Always On."""
     filter_text = ""
@@ -541,7 +547,13 @@ def prompt_assign_mod(
                 "Character Name:",
             )
             if new_name:
-                assign_mod(state, mod.mod_id, new_name)
+                assign_mod(
+                    state,
+                    mod.mod_id,
+                    new_name,
+                    auto_enable_always_on=not defer_enable,
+                    sync=not defer_enable,
+                )
                 return "assigned"
         elif key == "BACKSPACE":
             if filter_text:
@@ -550,7 +562,13 @@ def prompt_assign_mod(
         elif key == "ENTER":
             kind, label = options[cursor]
             if kind == "always":
-                assign_mod(state, mod.mod_id, ALWAYS_ON)
+                assign_mod(
+                    state,
+                    mod.mod_id,
+                    ALWAYS_ON,
+                    auto_enable_always_on=not defer_enable,
+                    sync=not defer_enable,
+                )
                 return "assigned"
             if kind == "new":
                 new_name = _prompt_text(
@@ -561,10 +579,22 @@ def prompt_assign_mod(
                     initial=filter_text,
                 )
                 if new_name:
-                    assign_mod(state, mod.mod_id, new_name)
+                    assign_mod(
+                        state,
+                        mod.mod_id,
+                        new_name,
+                        auto_enable_always_on=not defer_enable,
+                        sync=not defer_enable,
+                    )
                     return "assigned"
             else:
-                assign_mod(state, mod.mod_id, label)
+                assign_mod(
+                    state,
+                    mod.mod_id,
+                    label,
+                    auto_enable_always_on=not defer_enable,
+                    sync=not defer_enable,
+                )
                 return "assigned"
 
 
@@ -572,10 +602,14 @@ def run_assignment_wizard(
     stdscr: curses.window,
     state: AppState,
     config_path: Path | None,
-) -> None:
-    """Assign all currently unassigned mods interactively."""
+    *,
+    defer_enable: bool = True,
+    include_store: bool = False,
+) -> list[str]:
+    """Assign all currently unassigned mods interactively. Returns assigned mod IDs."""
     pending = unassigned_mods(state)
     total = len(pending)
+    assigned_ids: list[str] = []
     for idx, mod in enumerate(pending, start=1):
         outcome = prompt_assign_mod(
             stdscr,
@@ -583,10 +617,212 @@ def run_assignment_wizard(
             mod,
             progress_label=f"{idx}/{total}",
             wizard_mode=True,
+            defer_enable=defer_enable,
         )
-        save_state(state, config_path)
+        if outcome == "assigned":
+            assigned_ids.append(mod.mod_id)
+        save_state(state, config_path, include_store=include_store)
         if outcome == "quit":
             break
+    return assigned_ids
+
+
+def review_new_mods(
+    stdscr: curses.window,
+    state: AppState,
+    new_mod_ids: list[str],
+    config_path: Path | None,
+    *,
+    include_store: bool = False,
+) -> tuple[list[str], list[str], SyncResult] | None:
+    """Show newly added mods organized by character to review & enable before symlinking.
+
+    Defaults to enabling all new mods subject to at most 1 enabled per character.
+    Nothing is enabled or symlinked (and no existing active mods are disabled) until
+    confirmed with Enter. Pressing Esc/q cancels enabling.
+    """
+    eligible_ids = [
+        mid for mid in dict.fromkeys(new_mod_ids)
+        if mid in state.mods and not state.mods[mid].is_unassigned
+    ]
+    if not eligible_ids:
+        return None
+
+    eligible_set = set(eligible_ids)
+    staged = default_staged_enable_set(state, eligible_ids)
+
+    existing_active_by_char: dict[str, str] = {}
+    for mod in state.mods.values():
+        if (
+            mod.mod_id not in eligible_set
+            and mod.enabled
+            and not mod.is_always_on
+            and not mod.is_unassigned
+            and mod.category is not None
+        ):
+            existing_active_by_char[mod.category] = mod.mod_id
+
+    grouped: dict[str, list[ModEntry]] = {}
+    for mid in eligible_ids:
+        mod = state.mods[mid]
+        assert mod.category is not None
+        grouped.setdefault(mod.category, []).append(mod)
+
+    ordered_keys: list[str] = []
+    if ALWAYS_ON in grouped:
+        ordered_keys.append(ALWAYS_ON)
+    ordered_keys.extend(sorted((k for k in grouped if k != ALWAYS_ON), key=str.casefold))
+
+    rows: list[DisplayRow] = []
+    for gkey in ordered_keys:
+        gmods = sorted(grouped[gkey], key=lambda m: (m.name.casefold(), m.author.casefold()))
+        glabel = "★ Always On" if gkey == ALWAYS_ON else gkey
+        rows.append(
+            DisplayRow(
+                kind="group",
+                group_key=gkey,
+                label=glabel,
+                total_count=len(gmods),
+            )
+        )
+        for m in gmods:
+            rows.append(
+                DisplayRow(
+                    kind="mod",
+                    group_key=gkey,
+                    label=m.name,
+                    mod_id=m.mod_id,
+                )
+            )
+
+    cursor = 0
+    for idx, r in enumerate(rows):
+        if r.kind == "mod":
+            cursor = idx
+            break
+    scroll = 0
+
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+
+        title = f"Enable New Mods ({len(staged)}/{len(eligible_ids)} selected)"
+        _safe_addstr(stdscr, 1, 2, title, _pair(PAIR_HEADER, curses.A_BOLD))
+        _safe_addstr(stdscr, 2, 2, "─" * max(10, width - 4), _pair(PAIR_DIM, curses.A_DIM))
+        _safe_addstr(
+            stdscr,
+            3,
+            2,
+            "Review newly added mods by character (only 1 per character; nothing applied until Enter):",
+            _pair(PAIR_DIM),
+        )
+
+        list_top = 5
+        list_height = max(2, height - list_top - 3)
+        if cursor < scroll:
+            scroll = cursor
+        elif cursor >= scroll + list_height:
+            scroll = cursor - list_height + 1
+
+        for i in range(scroll, min(len(rows), scroll + list_height)):
+            y = list_top + (i - scroll)
+            row = rows[i]
+            selected = i == cursor
+            if selected:
+                _fill_line(stdscr, y, curses.A_REVERSE)
+
+            if row.kind == "group":
+                if row.group_key == ALWAYS_ON:
+                    active_in_group = sum(
+                        1 for m in grouped[row.group_key] if m.mod_id in staged
+                    )
+                    g_attr = _pair(PAIR_ALWAYS, curses.A_BOLD)
+                else:
+                    active_in_group = sum(
+                        1 for m in grouped[row.group_key] if m.mod_id in staged
+                    )
+                    g_attr = _pair(PAIR_HEADER, curses.A_BOLD)
+                if selected:
+                    g_attr = curses.A_REVERSE | curses.A_BOLD
+                _safe_addstr(
+                    stdscr,
+                    y,
+                    2,
+                    f"▾ {row.label} ({active_in_group}/{row.total_count} staged)",
+                    g_attr,
+                )
+            else:
+                assert row.mod_id is not None
+                mod = state.mods[row.mod_id]
+                is_on = mod.mod_id in staged
+                badge = "[●]" if is_on else "[ ]"
+                conflict_note = ""
+                if not mod.is_always_on and mod.category in existing_active_by_char:
+                    other_id = existing_active_by_char[mod.category]
+                    if is_on:
+                        conflict_note = f"  [replaces {other_id}]"
+                    else:
+                        conflict_note = f"  (active: {other_id})"
+                meta = f"by {mod.author}{conflict_note}"
+                if selected:
+                    _safe_addstr(
+                        stdscr,
+                        y,
+                        2,
+                        f"  {badge} {mod.name}  {meta}",
+                        curses.A_REVERSE | curses.A_BOLD,
+                    )
+                else:
+                    badge_attr = (
+                        _pair(PAIR_ENABLED, curses.A_BOLD)
+                        if is_on
+                        else _pair(PAIR_DIM, curses.A_DIM)
+                    )
+                    _safe_addstr(stdscr, y, 4, badge, badge_attr)
+                    _safe_addstr(stdscr, y, 8, mod.name, curses.A_BOLD if is_on else 0)
+                    meta_attr = (
+                        _pair(PAIR_ALWAYS, curses.A_BOLD)
+                        if (is_on and not mod.is_always_on and mod.category in existing_active_by_char)
+                        else _pair(PAIR_DIM, curses.A_DIM)
+                    )
+                    _safe_addstr(stdscr, y, 8 + len(mod.name) + 2, meta, meta_attr)
+
+        _safe_addstr(
+            stdscr,
+            height - 2,
+            2,
+            "Space: Toggle | a: Toggle all | Enter: Confirm & Apply | Esc/q: Skip enabling",
+            _pair(PAIR_DIM, curses.A_DIM),
+        )
+        stdscr.refresh()
+
+        key = _read_key(stdscr)
+        if key == curses.KEY_RESIZE:
+            continue
+        if key in ("ESC", "q", "Q"):
+            return None
+        if key in (curses.KEY_UP, "k"):
+            cursor = max(0, cursor - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            cursor = min(len(rows) - 1, cursor + 1)
+        elif key == curses.KEY_PPAGE:
+            cursor = max(0, cursor - list_height)
+        elif key == curses.KEY_NPAGE:
+            cursor = min(len(rows) - 1, cursor + list_height)
+        elif key == "g":
+            cursor = 0
+        elif key == "G":
+            cursor = max(0, len(rows) - 1)
+        elif key == " ":
+            row = rows[cursor]
+            if row.kind == "mod" and row.mod_id:
+                toggle_staged_mod(state, staged, row.mod_id)
+        elif key in ("a", "A"):
+            staged = toggle_all_staged_mods(state, eligible_ids, staged)
+        elif key == "ENTER":
+            enabled_ids, disabled_others, sync = apply_new_mod_selections(state, staged)
+            save_state(state, config_path, include_store=include_store)
+            return enabled_ids, disabled_others, sync
 
 
 def _show_help(stdscr: curses.window) -> None:
@@ -1635,16 +1871,38 @@ class MainTUI:
     def _handle_rescan(self) -> None:
         added, removed = discover_and_merge(self.state)
         sync = sync_symlinks(self.state)
-        save_state(self.state, self.config_path)
+        self._save_game()
 
+        enabled_count = 0
         if added:
-            run_assignment_wizard(self.stdscr, self.state, self.config_path)
-            sync = sync_symlinks(self.state)
-            save_state(self.state, self.config_path)
+            assigned_ids = run_assignment_wizard(
+                self.stdscr,
+                self.state,
+                self.config_path,
+                include_store=not self.multi_game_enabled,
+            )
+            if assigned_ids:
+                res = review_new_mods(
+                    self.stdscr,
+                    self.state,
+                    assigned_ids,
+                    self.config_path,
+                    include_store=not self.multi_game_enabled,
+                )
+                if res is not None:
+                    enabled_ids, _, sync = res
+                    enabled_count = len(enabled_ids)
+                else:
+                    sync = sync_symlinks(self.state)
+            else:
+                sync = sync_symlinks(self.state)
+            self._save_game()
 
         parts = []
         if added:
             parts.append(f"{len(added)} new")
+        if enabled_count:
+            parts.append(f"{enabled_count} enabled")
         if removed:
             parts.append(f"{len(removed)} removed")
         if sync.warnings:
@@ -1895,6 +2153,7 @@ class MainTUI:
         installed_count = 0
         backup_count = 0
         failures: list[str] = []
+        assigned_ids: list[str] = []
         done_count = 0
         total_jobs = len(jobs)
 
@@ -1953,7 +2212,7 @@ class MainTUI:
                     backup_count += 1
                 if sync.warnings:
                     self._set_status("; ".join(sync.warnings), warn=True)
-                save_state(self.state, self.config_path)
+                self._save_game()
 
                 if entry.is_unassigned:
                     still_running = total_jobs - done_count - result_queue.qsize()
@@ -1963,8 +2222,31 @@ class MainTUI:
                             prog += f" — {still_running} downloading"
                     else:
                         prog = ""
-                    prompt_assign_mod(self.stdscr, self.state, entry, progress_label=prog)
-                    save_state(self.state, self.config_path)
+                    assign_outcome = prompt_assign_mod(
+                        self.stdscr,
+                        self.state,
+                        entry,
+                        progress_label=prog,
+                        defer_enable=True,
+                    )
+                    if assign_outcome == "assigned":
+                        assigned_ids.append(entry.mod_id)
+                    self._save_game()
+
+        enabled_count = 0
+        if assigned_ids:
+            review_res = review_new_mods(
+                self.stdscr,
+                self.state,
+                assigned_ids,
+                self.config_path,
+                include_store=not self.multi_game_enabled,
+            )
+            if review_res is not None:
+                enabled_ids, _, sync = review_res
+                enabled_count = len(enabled_ids)
+                if sync.warnings:
+                    self._set_status("; ".join(sync.warnings), warn=True)
 
         if failures:
             _show_message(
@@ -1976,6 +2258,8 @@ class MainTUI:
 
         if installed_count:
             parts = [f"Downloaded {installed_count} mod(s)"]
+            if enabled_count:
+                parts.append(f"{enabled_count} enabled")
             if backup_count:
                 parts.append(f"{backup_count} backed up")
             if failures:
@@ -2037,6 +2321,7 @@ class MainTUI:
         imported_count = 0
         backup_count = 0
         failures: list[str] = []
+        assigned_ids: list[str] = []
 
         for idx, item in enumerate(chosen, start=1):
             prog = f"{idx}/{len(chosen)}" if len(chosen) > 1 else ""
@@ -2111,14 +2396,39 @@ class MainTUI:
                 backup_count += 1
             if sync.warnings:
                 self._set_status("; ".join(sync.warnings), warn=True)
-            save_state(self.state, self.config_path)
+            self._save_game()
 
             if entry.is_unassigned:
-                prompt_assign_mod(self.stdscr, self.state, entry, progress_label=prog)
-                save_state(self.state, self.config_path)
+                assign_outcome = prompt_assign_mod(
+                    self.stdscr,
+                    self.state,
+                    entry,
+                    progress_label=prog,
+                    defer_enable=True,
+                )
+                if assign_outcome == "assigned":
+                    assigned_ids.append(entry.mod_id)
+                self._save_game()
+
+        enabled_count = 0
+        if assigned_ids:
+            review_res = review_new_mods(
+                self.stdscr,
+                self.state,
+                assigned_ids,
+                self.config_path,
+                include_store=not self.multi_game_enabled,
+            )
+            if review_res is not None:
+                enabled_ids, _, sync = review_res
+                enabled_count = len(enabled_ids)
+                if sync.warnings:
+                    self._set_status("; ".join(sync.warnings), warn=True)
 
         if imported_count:
             parts = [f"Imported {imported_count} mod(s)"]
+            if enabled_count:
+                parts.append(f"{enabled_count} enabled")
             if backup_count:
                 parts.append(f"{backup_count} backed up")
             if failures:
@@ -2847,7 +3157,9 @@ class MainTUI:
                     added_mods, removed_mods = discover_and_merge(new_state)
                     pending = unassigned_mods(new_state)
                     if pending and (not new_state.init_completed or added_mods):
-                        run_assignment_wizard(stdscr, new_state, gpath)
+                        assigned_ids = run_assignment_wizard(stdscr, new_state, gpath)
+                        if assigned_ids:
+                            review_new_mods(stdscr, new_state, assigned_ids, gpath)
                     sync = sync_symlinks(new_state)
                     save_state(new_state, gpath)
                     msg = f"Switched to '{chosen}'"
@@ -2950,9 +3262,22 @@ class MainTUI:
                 if not pending:
                     self._set_status("All mods are already assigned.")
                 else:
-                    run_assignment_wizard(self.stdscr, self.state, self.config_path)
+                    assigned_ids = run_assignment_wizard(
+                        self.stdscr,
+                        self.state,
+                        self.config_path,
+                        include_store=not self.multi_game_enabled,
+                    )
+                    if assigned_ids:
+                        review_new_mods(
+                            self.stdscr,
+                            self.state,
+                            assigned_ids,
+                            self.config_path,
+                            include_store=not self.multi_game_enabled,
+                        )
                     sync_symlinks(self.state)
-                    save_state(self.state, self.config_path)
+                    self._save_game()
                     self._set_status("Assignment wizard finished.")
             elif key in ("s", "S"):
                 self._handle_settings()
@@ -3279,7 +3604,9 @@ def _add_game_flow(
         added, _ = discover_and_merge(new_state)
         pending = unassigned_mods(new_state)
         if pending and (not new_state.init_completed or added):
-            run_assignment_wizard(stdscr, new_state, gpath)
+            assigned_ids = run_assignment_wizard(stdscr, new_state, gpath)
+            if assigned_ids:
+                review_new_mods(stdscr, new_state, assigned_ids, gpath)
         sync_symlinks(new_state)
 
         common.register_game(game_name, store_str)
@@ -3316,7 +3643,9 @@ def _add_game_flow(
 
     discover_and_merge(new_state)
     if unassigned_mods(new_state):
-        run_assignment_wizard(stdscr, new_state, gpath)
+        assigned_ids = run_assignment_wizard(stdscr, new_state, gpath)
+        if assigned_ids:
+            review_new_mods(stdscr, new_state, assigned_ids, gpath)
     sync_symlinks(new_state)
     save_state(new_state, gpath)
     return game_name, new_state, gpath, f"Added new game '{game_name}'."
@@ -3353,7 +3682,13 @@ def launch_tui(
             added, removed = discover_and_merge(state)
             pending = unassigned_mods(state)
             if pending and (not state.init_completed or added):
-                run_assignment_wizard(stdscr, state, standalone_config_path)
+                assigned_ids = run_assignment_wizard(
+                    stdscr, state, standalone_config_path, include_store=True
+                )
+                if assigned_ids:
+                    review_new_mods(
+                        stdscr, state, assigned_ids, standalone_config_path, include_store=True
+                    )
             sync = sync_symlinks(state)
             save_state(state, standalone_config_path, include_store=True)
             tui = MainTUI(
@@ -3453,8 +3788,9 @@ def launch_tui(
         added, removed = discover_and_merge(state)
         pending = unassigned_mods(state)
         if pending and (not state.init_completed or added):
-            run_assignment_wizard(stdscr, state, game_path)
-
+            assigned_ids = run_assignment_wizard(stdscr, state, game_path)
+            if assigned_ids:
+                review_new_mods(stdscr, state, assigned_ids, game_path)
         sync = sync_symlinks(state)
         save_state(state, game_path)
 

@@ -5,10 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from mod_manager.manager import (
     AuthorConflictResolution,
+    apply_new_mod_selections,
     assign_mod,
+    default_staged_enable_set,
     discover_and_merge,
     find_author_merge_conflicts,
     find_character_collision,
@@ -18,10 +21,12 @@ from mod_manager.manager import (
     rename_or_merge_author,
     scan_store,
     sync_symlinks,
+    toggle_all_staged_mods,
     toggle_mod,
+    toggle_staged_mod,
 )
 from mod_manager.models import ALWAYS_ON, AppState, ModEntry, ModSource, load_state, save_state
-from mod_manager.tui import MainTUI, _complete_dir_path
+from mod_manager.tui import MainTUI, _complete_dir_path, review_new_mods
 
 
 class ModManagerTests(unittest.TestCase):
@@ -361,6 +366,128 @@ class ModManagerTests(unittest.TestCase):
         # Stops at the first match in characters list order
         m_both = ModEntry(author="a", name="hutao_and_raiden_pack")
         self.assertEqual(guess_character_for_mod(m_both, chars), "Hu Tao")
+
+    def test_new_mod_staged_review_exclusivity_cancel_and_confirm(self) -> None:
+        # Existing active mod on Raiden before new mods arrive
+        discover_and_merge(self.state)
+        assign_mod(self.state, "author1/raiden_summer", "Raiden")
+        toggle_mod(self.state, "author1/raiden_summer")
+        self.assertTrue((self.mods_dir / "author1__raiden_summer").is_symlink())
+
+        # Add 3 new mods on disk: two for Raiden, one Always On
+        (self.store / "author3" / "raiden_new_a").mkdir(parents=True)
+        (self.store / "author3" / "raiden_new_b").mkdir(parents=True)
+        (self.store / "author3" / "new_hud").mkdir(parents=True)
+        added, _ = discover_and_merge(self.state)
+        self.assertEqual(
+            sorted(added),
+            ["author3/new_hud", "author3/raiden_new_a", "author3/raiden_new_b"],
+        )
+
+        # Deferred assignment must NOT enable Always On or touch symlinks yet
+        assign_mod(
+            self.state,
+            "author3/new_hud",
+            ALWAYS_ON,
+            auto_enable_always_on=False,
+            sync=False,
+        )
+        assign_mod(
+            self.state,
+            "author2/raiden_kimono",
+            "Raiden",
+            auto_enable_always_on=False,
+            sync=False,
+        )
+        assign_mod(
+            self.state,
+            "author3/raiden_new_a",
+            "Raiden",
+            auto_enable_always_on=False,
+            sync=False,
+        )
+        assign_mod(
+            self.state,
+            "author3/raiden_new_b",
+            "Raiden",
+            auto_enable_always_on=False,
+            sync=False,
+        )
+        new_ids = [
+            "author3/new_hud",
+            "author2/raiden_kimono",
+            "author3/raiden_new_a",
+            "author3/raiden_new_b",
+        ]
+        self.assertFalse(self.state.mods["author3/new_hud"].enabled)
+        self.assertFalse((self.mods_dir / "author3__new_hud").exists())
+        self.assertTrue(self.state.mods["author1/raiden_summer"].enabled)
+
+        # Default staged set enables Always On + 1 mod per character
+        staged = default_staged_enable_set(self.state, new_ids)
+        self.assertIn("author3/new_hud", staged)
+        raiden_staged = [m for m in staged if self.state.mods[m].category == "Raiden"]
+        self.assertEqual(len(raiden_staged), 1)
+
+        # Switching within Raiden keeps only 1 staged for Raiden
+        toggle_staged_mod(self.state, staged, "author3/raiden_new_b")
+        raiden_staged2 = [m for m in staged if self.state.mods[m].category == "Raiden"]
+        self.assertEqual(raiden_staged2, ["author3/raiden_new_b"])
+
+        # Toggle all off, then back on
+        staged = toggle_all_staged_mods(self.state, new_ids, staged)
+        self.assertEqual(staged, set())
+        staged = toggle_all_staged_mods(self.state, new_ids, staged)
+        self.assertIn("author3/new_hud", staged)
+        self.assertEqual(
+            len([m for m in staged if self.state.mods[m].category == "Raiden"]), 1
+        )
+
+        # TUI review: pressing Esc cancels without enabling new mods or disabling existing Raiden mod
+        class _SeqWin:
+            def __init__(self, seq: list[str]) -> None:
+                self._seq = list(seq)
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 100)
+
+            def erase(self) -> None:
+                pass
+
+            def refresh(self) -> None:
+                pass
+
+            def addstr(self, *_args, **_kwargs) -> None:
+                pass
+
+            def get_wch(self) -> str:
+                return self._seq.pop(0)
+
+        cfg = self.root / "mods_data.json"
+        with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
+            cancel_res = review_new_mods(_SeqWin(["\x1b"]), self.state, new_ids, cfg)  # type: ignore[arg-type]
+        self.assertIsNone(cancel_res)
+        self.assertTrue(self.state.mods["author1/raiden_summer"].enabled)
+        self.assertTrue((self.mods_dir / "author1__raiden_summer").is_symlink())
+        self.assertFalse(self.state.mods["author3/new_hud"].enabled)
+        self.assertFalse((self.mods_dir / "author3__new_hud").exists())
+
+        # TUI review: toggle all off ('a'), toggle all back on ('a'), move down to raiden_new_b ('j','j'), Space, Enter
+        # Wait: sorted rows are:
+        # 0: group Always On, 1: author3/new_hud, 2: group Raiden, 3: author2/raiden_kimono, 4: author3/raiden_new_a, 5: author3/raiden_new_b
+        # Initial cursor starts on row 1 (author3/new_hud). Move down 4 -> row 5 (author3/raiden_new_b).
+        keys = ["a", "a", "j", "j", "j", "j", " ", "\n"]
+        with mock.patch("mod_manager.tui.curses.has_colors", return_value=False):
+            confirm_res = review_new_mods(_SeqWin(keys), self.state, new_ids, cfg)  # type: ignore[arg-type]
+        assert confirm_res is not None
+        enabled_ids, disabled_others, _ = confirm_res
+        self.assertEqual(sorted(enabled_ids), ["author3/new_hud", "author3/raiden_new_b"])
+        self.assertEqual(disabled_others, ["author1/raiden_summer"])
+        self.assertFalse(self.state.mods["author1/raiden_summer"].enabled)
+        self.assertFalse((self.mods_dir / "author1__raiden_summer").exists())
+        self.assertTrue((self.mods_dir / "author3__new_hud").is_symlink())
+        self.assertTrue((self.mods_dir / "author3__raiden_new_b").is_symlink())
+        self.assertFalse((self.mods_dir / "author2__raiden_kimono").exists())
 
 
 if __name__ == "__main__":

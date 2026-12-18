@@ -209,12 +209,20 @@ def sync_symlinks(state: AppState) -> SyncResult:
     return result
 
 
-def assign_mod(state: AppState, mod_id: str, category: str) -> SyncResult:
-    """Assign a mod to a character or ALWAYS_ON and sync symlinks."""
+def assign_mod(
+    state: AppState,
+    mod_id: str,
+    category: str,
+    *,
+    auto_enable_always_on: bool = True,
+    sync: bool = True,
+) -> SyncResult:
+    """Assign a mod to a character or ALWAYS_ON and optionally sync symlinks."""
     mod = state.mods[mod_id]
     if category == ALWAYS_ON:
         mod.category = ALWAYS_ON
-        mod.enabled = True
+        if auto_enable_always_on:
+            mod.enabled = True
     else:
         char_name = state.add_character(category)
         mod.category = char_name
@@ -229,7 +237,91 @@ def assign_mod(state: AppState, mod_id: str, category: str) -> SyncResult:
     if not unassigned_mods(state):
         state.init_completed = True
 
-    return sync_symlinks(state)
+    return sync_symlinks(state) if sync else SyncResult()
+
+
+def default_staged_enable_set(state: AppState, new_mod_ids: list[str]) -> set[str]:
+    """Compute default staged enabled set: all Always On + first new mod per character."""
+    staged: set[str] = set()
+    seen_chars: set[str] = set()
+    ordered = sorted(
+        (state.mods[mid] for mid in new_mod_ids if mid in state.mods),
+        key=lambda m: (
+            "" if m.is_always_on else (m.category or "").casefold(),
+            m.name.casefold(),
+            m.author.casefold(),
+        ),
+    )
+    for mod in ordered:
+        if mod.is_unassigned:
+            continue
+        if mod.is_always_on:
+            staged.add(mod.mod_id)
+        elif mod.category not in seen_chars:
+            assert mod.category is not None
+            seen_chars.add(mod.category)
+            staged.add(mod.mod_id)
+    return staged
+
+
+def toggle_staged_mod(state: AppState, staged: set[str], mod_id: str) -> None:
+    """Toggle mod_id in staged set without mutating state.mods; enforces 1 per character."""
+    if mod_id in staged:
+        staged.remove(mod_id)
+        return
+    mod = state.mods.get(mod_id)
+    if mod is None or mod.is_unassigned:
+        return
+    if not mod.is_always_on:
+        for oid in list(staged):
+            other = state.mods.get(oid)
+            if other is not None and other.category == mod.category:
+                staged.remove(oid)
+    staged.add(mod_id)
+
+
+def toggle_all_staged_mods(
+    state: AppState,
+    new_mod_ids: list[str],
+    staged: set[str],
+) -> set[str]:
+    """If any staged mod is enabled, disable all; otherwise enable max 1 per character."""
+    if staged:
+        return set()
+    return default_staged_enable_set(state, new_mod_ids)
+
+
+def apply_new_mod_selections(
+    state: AppState,
+    staged_enabled: set[str],
+) -> tuple[list[str], list[str], SyncResult]:
+    """Enable staged_enabled mods, disabling conflicting active mods, and sync symlinks."""
+    enabled_ids: list[str] = []
+    disabled_others: list[str] = []
+    seen_chars: set[str] = set()
+
+    for mid in sorted(staged_enabled):
+        mod = state.mods.get(mid)
+        if mod is None or mod.is_unassigned:
+            continue
+        if not mod.is_always_on:
+            assert mod.category is not None
+            if mod.category in seen_chars:
+                continue
+            seen_chars.add(mod.category)
+            for other in state.mods.values():
+                if (
+                    other.mod_id != mid
+                    and other.category == mod.category
+                    and other.enabled
+                ):
+                    other.enabled = False
+                    disabled_others.append(other.mod_id)
+        mod.enabled = True
+        enabled_ids.append(mid)
+
+    sync = sync_symlinks(state)
+    return enabled_ids, disabled_others, sync
 
 
 def toggle_mod(state: AppState, mod_id: str) -> ToggleResult:
