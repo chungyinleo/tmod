@@ -406,6 +406,92 @@ def backup_mod_folder(state: AppState, author: str, mod_name: str) -> Path:
     return candidate
 
 
+_BACKUP_SUFFIX_RE = re.compile(r"__\d{8}_\d{6}(?:_\d+)?$")
+
+
+def original_name_from_backup(backup_name: str) -> str:
+    """Strip the backup timestamp suffix added by backup_mod_folder."""
+    stripped = _BACKUP_SUFFIX_RE.sub("", backup_name).strip()
+    return stripped or backup_name
+
+
+def restore_backup(
+    state: AppState,
+    backup: BackupEntry,
+    target_name: str | None = None,
+    *,
+    replace_existing: bool = False,
+) -> tuple[ModEntry, Path | None, SyncResult]:
+    """Restore a backed-up mod folder from .backups back into mods_store.
+
+    If the destination already exists and replace_existing is False, raises
+    FileExistsError. If replace_existing is True, moves the existing mod to
+    .backups before restoring. Returns (entry, replaced_backup_path, sync_result).
+    """
+    root = backup_root(state).resolve()
+    src = backup.path.resolve()
+    if root not in src.parents or not src.is_dir():
+        raise FileNotFoundError(f"Backup folder not found inside .backups: {backup.path}")
+
+    mod_name = (target_name if target_name is not None else original_name_from_backup(backup.name)).strip()
+    if not mod_name or mod_name in (".", "..") or mod_name.startswith(".") or any(
+        sep in mod_name for sep in ("/", "\\", "\x00")
+    ):
+        raise ValueError(f"Invalid target mod folder name: {mod_name!r}")
+
+    author = backup.author
+    dest_dir = state.store_path / author / mod_name
+
+    replaced_backup: Path | None = None
+    if dest_dir.exists():
+        if not replace_existing:
+            raise FileExistsError(f"Mod folder already exists: {dest_dir}")
+        replaced_backup = backup_mod_folder(state, author, mod_name)
+
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dest_dir))
+
+    # Clean up empty backup author directory and .backups root if now empty.
+    src_parent = src.parent
+    if src_parent != root and src_parent.is_dir() and not any(src_parent.iterdir()):
+        src_parent.rmdir()
+    if root.is_dir() and not any(root.iterdir()):
+        root.rmdir()
+
+    mod_id = make_mod_id(author, mod_name)
+    entry = ModEntry(
+        author=author,
+        name=mod_name,
+        category=None,
+        enabled=False,
+        source=None,
+    )
+    state.mods[mod_id] = entry
+    sync = sync_symlinks(state)
+    return entry, replaced_backup, sync
+
+
+def remove_mod_to_backup(state: AppState, mod_id: str) -> tuple[Path | None, SyncResult]:
+    """Move a mod from mods_store to .backups, remove it from state, and sync symlinks.
+
+    Removes the author directory if it becomes empty. Keeps state.characters intact.
+    Returns (backup_path, sync_result).
+    """
+    mod = state.mods[mod_id]
+    mod_dir = state.store_path / mod.author / mod.name
+    backup_path: Path | None = None
+    if mod_dir.exists():
+        backup_path = backup_mod_folder(state, mod.author, mod.name)
+
+    author_dir = state.store_path / mod.author
+    if author_dir.is_dir() and not any(author_dir.iterdir()):
+        author_dir.rmdir()
+
+    del state.mods[mod_id]
+    sync = sync_symlinks(state)
+    return backup_path, sync
+
+
 def _dir_size(path: Path) -> int:
     total = 0
     for root, _, files in os.walk(path):

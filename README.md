@@ -55,10 +55,11 @@ pip install --user .
 | `Tab` or `v` | Switch between **By Character** and **By Author** |
 | `a` | Assign / reassign mod to character or Always On |
 | `e` | Rename / merge current Character or Author group |
+| `x` | Remove selected mod from store (moves to `.backups`) |
 | `d` | Download one or many mods in parallel from GameBanana URLs |
 | `i` | Import local archive(s) or mod folder(s) (remembers last path) |
 | `u` / `U` | Check selected mod / all tracked mods for updates |
-| `b` | View and clean backups in `.backups` |
+| `b` | View, restore (`r`), and clean backups in `.backups` |
 | `/` | Filter mods by name, author, or character |
 | `Esc` | Clear active filter |
 | `r` | Rescan Mods Store for new or removed mods |

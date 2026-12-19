@@ -54,8 +54,11 @@ from .manager import (
     install_staged_mod,
     known_authors,
     list_backups,
+    original_name_from_backup,
+    remove_mod_to_backup,
     rename_character,
     rename_or_merge_author,
+    restore_backup,
     sync_symlinks,
     toggle_all_staged_mods,
     toggle_mod,
@@ -838,6 +841,7 @@ def _show_help(stdscr: curses.window) -> None:
             ("Space or Enter", "Toggle mod on/off (or collapse group on header)"),
             ("a", "Assign / reassign mod to character or Always On"),
             ("e", "Edit / rename current Character or Author group"),
+            ("x", "Remove selected mod from store (moves to .backups)"),
             ("Tab or v", "Switch between By Character and By Author view"),
             ("/", "Filter mods by name, author, or character"),
             ("Esc", "Clear active filter"),
@@ -2687,7 +2691,7 @@ class MainTUI:
                 stdscr,
                 height - 2,
                 2,
-                "d: Delete selected backup | C: Clean ALL backups | Esc/q: Back",
+                "r: Restore | d: Delete selected backup | C: Clean ALL backups | Esc/q: Back",
                 _pair(PAIR_DIM, curses.A_DIM),
             )
             stdscr.refresh()
@@ -2703,6 +2707,69 @@ class MainTUI:
                 cursor = max(0, cursor - 1)
             elif key in (curses.KEY_DOWN, "j"):
                 cursor = min(len(backups) - 1, cursor + 1)
+            elif key in ("r", "R"):
+                target = backups[cursor]
+                mod_name = sanitize_folder_name(
+                    original_name_from_backup(target.name), "restored_mod"
+                )
+                replace_existing = False
+                while (self.state.store_path / target.author / mod_name).exists():
+                    action = _resolve_collision(stdscr, target.author, mod_name)
+                    if action == "cancel":
+                        mod_name = ""
+                        break
+                    if action == "backup_replace":
+                        replace_existing = True
+                        break
+                    renamed = _prompt_text(
+                        stdscr,
+                        "Rename Restored Mod",
+                        f"Enter a new folder name under {target.author}/:",
+                        "Folder Name:",
+                        initial=mod_name,
+                    )
+                    if not renamed:
+                        mod_name = ""
+                        break
+                    mod_name = sanitize_folder_name(renamed, mod_name)
+                if not mod_name:
+                    self._set_status("Restore cancelled.")
+                    continue
+                try:
+                    entry, replaced_backup, sync = restore_backup(
+                        self.state,
+                        target,
+                        target_name=mod_name,
+                        replace_existing=replace_existing,
+                    )
+                except (FileExistsError, FileNotFoundError, ValueError, OSError) as exc:
+                    _show_message(stdscr, "Restore Failed", str(exc), is_error=True)
+                    self._set_status(str(exc), warn=True)
+                    continue
+                self.available_updates.pop(entry.mod_id, None)
+                self._save_game()
+                assign_outcome = prompt_assign_mod(
+                    stdscr, self.state, entry, defer_enable=True
+                )
+                if assign_outcome == "assigned":
+                    self._save_game()
+                    review_res = review_new_mods(
+                        stdscr,
+                        self.state,
+                        [entry.mod_id],
+                        self.config_path,
+                        include_store=not self.multi_game_enabled,
+                    )
+                    if review_res is not None:
+                        _, _, sync = review_res
+                self._save_game()
+                msg = f"Restored {entry.mod_id}"
+                if replaced_backup is not None:
+                    msg += " (existing mod backed up)"
+                if sync.warnings:
+                    self._set_status("; ".join(sync.warnings), warn=True)
+                else:
+                    self._set_status(msg + ".")
             elif key in ("d", "D", curses.KEY_DC):
                 target = backups[cursor]
                 if _prompt_yes_no(
@@ -2799,6 +2866,35 @@ class MainTUI:
             self._rename_character_flow(row.group_key)
         else:
             self._rename_author_flow(row.group_key)
+
+    def _handle_remove_mod(self, rows: list[DisplayRow]) -> None:
+        row = rows[self.cursor]
+        if row.kind != "mod" or not row.mod_id:
+            self._set_status("Select a mod to remove.", warn=True)
+            return
+        mod = self.state.mods[row.mod_id]
+        active_note = " It is currently enabled and will be unlinked." if mod.enabled else ""
+        if not _prompt_yes_no(
+            self.stdscr,
+            "Remove Mod",
+            f"Move '{mod.mod_id}' to .backups and remove it from the store?{active_note}",
+        ):
+            self._set_status("Remove cancelled.")
+            return
+        try:
+            backup_path, sync = remove_mod_to_backup(self.state, mod.mod_id)
+        except OSError as exc:
+            _show_message(self.stdscr, "Remove Failed", str(exc), is_error=True)
+            self._set_status(str(exc), warn=True)
+            return
+        self.available_updates.pop(mod.mod_id, None)
+        self._save_game()
+        if sync.warnings:
+            self._set_status("; ".join(sync.warnings), warn=True)
+        elif backup_path is not None:
+            self._set_status(f"Removed {mod.mod_id} (backed up to .backups).")
+        else:
+            self._set_status(f"Removed {mod.mod_id} (folder was already missing).")
 
     def _rename_character_flow(self, old_name: str) -> None:
         if old_name in (ALWAYS_ON, "__unassigned__"):
@@ -3224,6 +3320,8 @@ class MainTUI:
                         self._set_status(f"Assigned {mod.mod_id} -> {cat}.")
             elif key in ("e", "E") and rows:
                 self._handle_rename_group(rows)
+            elif key in ("x", "X") and rows:
+                self._handle_remove_mod(rows)
             elif key in ("d", "D"):
                 self._handle_download()
             elif key in ("i", "I"):

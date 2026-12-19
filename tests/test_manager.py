@@ -17,8 +17,11 @@ from tmod.manager import (
     find_character_collision,
     guess_character_for_mod,
     list_backups,
+    original_name_from_backup,
+    remove_mod_to_backup,
     rename_character,
     rename_or_merge_author,
+    restore_backup,
     scan_store,
     sync_symlinks,
     toggle_all_staged_mods,
@@ -488,6 +491,111 @@ class ModManagerTests(unittest.TestCase):
         self.assertTrue((self.mods_dir / "author3__new_hud").is_symlink())
         self.assertTrue((self.mods_dir / "author3__raiden_new_b").is_symlink())
         self.assertFalse((self.mods_dir / "author2__raiden_kimono").exists())
+
+    def test_remove_mod_to_backup_and_tui_confirmation(self) -> None:
+        discover_and_merge(self.state)
+        assign_mod(self.state, "author1/hud_fix", ALWAYS_ON)
+        assign_mod(self.state, "author1/raiden_summer", "Raiden")
+        assign_mod(self.state, "author2/raiden_kimono", "SoloChar")
+        toggle_mod(self.state, "author2/raiden_kimono")
+
+        cfg = self.root / "mods_data.json"
+        save_state(self.state, cfg)
+        tui = MainTUI(stdscr=None, state=self.state, config_path=cfg)  # type: ignore[arg-type]
+        rows = tui._build_rows()
+        kimono_idx = next(i for i, r in enumerate(rows) if r.mod_id == "author2/raiden_kimono")
+        tui.cursor = kimono_idx
+
+        # Cancelling leaves mod, symlink, and author dir untouched
+        with mock.patch("tmod.tui._prompt_yes_no", return_value=False):
+            tui._handle_remove_mod(rows)
+        self.assertIn("author2/raiden_kimono", self.state.mods)
+        self.assertTrue((self.store / "author2" / "raiden_kimono").is_dir())
+        self.assertTrue((self.mods_dir / "author2__raiden_kimono").is_symlink())
+
+        # Confirming moves enabled mod to .backups, unlinks symlink, removes empty author2 dir, keeps character
+        with mock.patch("tmod.tui._prompt_yes_no", return_value=True):
+            tui._handle_remove_mod(rows)
+        self.assertNotIn("author2/raiden_kimono", self.state.mods)
+        self.assertFalse((self.store / "author2").exists())
+        self.assertFalse((self.mods_dir / "author2__raiden_kimono").exists())
+        self.assertIn("SoloChar", self.state.known_characters())
+        self.assertEqual(len(list_backups(self.state)), 1)
+
+        # Removing one mod from author1 leaves author1 dir intact with remaining mod
+        backup_path, _ = remove_mod_to_backup(self.state, "author1/hud_fix")
+        self.assertIsNotNone(backup_path)
+        self.assertTrue(backup_path.is_dir())  # type: ignore[union-attr]
+        self.assertNotIn("author1/hud_fix", self.state.mods)
+        self.assertFalse((self.mods_dir / "author1__hud_fix").exists())
+        self.assertTrue((self.store / "author1" / "raiden_summer").is_dir())
+        self.assertEqual(len(list_backups(self.state)), 2)
+        self.assertEqual(scan_store(self.store), [("author1", "raiden_summer")])
+
+    def test_restore_backup_and_conflict_resolution(self) -> None:
+        self.assertEqual(original_name_from_backup("raiden__20261218_195100"), "raiden")
+        self.assertEqual(original_name_from_backup("raiden__20261218_195100_2"), "raiden")
+        self.assertEqual(original_name_from_backup("plain_mod"), "plain_mod")
+
+        # Create marker file in raiden_summer, remove to backup, then restore cleanly
+        mod_dir = self.store / "author1" / "raiden_summer"
+        (mod_dir / "marker.txt").write_text("backup_v1", encoding="utf-8")
+        discover_and_merge(self.state)
+        assign_mod(self.state, "author1/raiden_summer", "Raiden")
+        remove_mod_to_backup(self.state, "author1/raiden_summer")
+        backups = list_backups(self.state)
+        self.assertEqual(len(backups), 1)
+
+        entry, replaced, _ = restore_backup(self.state, backups[0])
+        self.assertIsNone(replaced)
+        self.assertEqual(entry.mod_id, "author1/raiden_summer")
+        self.assertTrue(entry.is_unassigned)
+        self.assertEqual((mod_dir / "marker.txt").read_text(encoding="utf-8"), "backup_v1")
+        self.assertEqual(list_backups(self.state), [])
+        self.assertFalse((self.store / ".backups").exists())
+
+        # Create conflict: remove backup_v1, put v2 at same path and enable it
+        remove_mod_to_backup(self.state, "author1/raiden_summer")
+        v1_backup = list_backups(self.state)[0]
+        mod_dir.mkdir(parents=True)
+        (mod_dir / "marker.txt").write_text("current_v2", encoding="utf-8")
+        discover_and_merge(self.state)
+        assign_mod(self.state, "author1/raiden_summer", "Raiden")
+        toggle_mod(self.state, "author1/raiden_summer")
+
+        # Without replace_existing raises FileExistsError
+        with self.assertRaises(FileExistsError):
+            restore_backup(self.state, v1_backup)
+
+        # With rename target_name restores side-by-side without touching current_v2
+        renamed_entry, replaced_none, _ = restore_backup(
+            self.state, v1_backup, target_name="raiden_summer_old"
+        )
+        self.assertIsNone(replaced_none)
+        self.assertEqual(renamed_entry.mod_id, "author1/raiden_summer_old")
+        self.assertEqual((mod_dir / "marker.txt").read_text(encoding="utf-8"), "current_v2")
+        self.assertEqual(
+            (self.store / "author1" / "raiden_summer_old" / "marker.txt").read_text(encoding="utf-8"),
+            "backup_v1",
+        )
+        self.assertTrue((self.mods_dir / "author1__raiden_summer").is_symlink())
+
+        # Move raiden_summer_old back to backups and restore with replace_existing=True
+        remove_mod_to_backup(self.state, "author1/raiden_summer_old")
+        old_backup = list_backups(self.state)[0]
+        replaced_entry, replaced_backup, _ = restore_backup(
+            self.state, old_backup, target_name="raiden_summer", replace_existing=True
+        )
+        self.assertIsNotNone(replaced_backup)
+        self.assertEqual(replaced_entry.mod_id, "author1/raiden_summer")
+        self.assertFalse(replaced_entry.enabled)
+        self.assertFalse((self.mods_dir / "author1__raiden_summer").exists())
+        self.assertEqual((mod_dir / "marker.txt").read_text(encoding="utf-8"), "backup_v1")
+        # Previous current_v2 was moved to .backups
+        self.assertEqual(
+            (replaced_backup / "marker.txt").read_text(encoding="utf-8"),  # type: ignore[operator]
+            "current_v2",
+        )
 
 
 if __name__ == "__main__":
